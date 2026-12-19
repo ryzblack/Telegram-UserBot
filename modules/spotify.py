@@ -1,7 +1,8 @@
-__MODULE__ = "Spotify и Last.fm 🎧"
+__MODULE__ = "Spotify, Last.fm и Libre.fm 🎧"
 __HELP__ = (
     "<code>.spotify</code> — Какой трек сейчас играет в Spotify\n"
     "<code>.lastfm</code> — Текущий трек Last.fm\n"
+    "<code>.librefm</code> — Текущий трек Libre.fm\n"
     "<code>.np</code> — Текущий трек по приоритету из config.py"
 )
 
@@ -15,7 +16,7 @@ import config
 import requests
 from pyrogram import Client, filters
 from pyrogram.types import Message
-from services.now_playing import PlaybackError, Track, current_track
+from services.now_playing import PROVIDERS, PlaybackError, Track, current_track
 from utils import ONLY_ME, PREFIXES, spotify_get_access_token, link_emoji, spotify_emoji
 
 SONGLINK_API_KEY = getattr(config, "SONGLINK_API_KEY", None)
@@ -155,7 +156,7 @@ async def send_track(client, msg, track: Track):
     )
 
 
-@Client.on_message(filters.command(["spotify", "lastfm", "np"], prefixes=PREFIXES) & ONLY_ME)
+@Client.on_message(filters.command([*PROVIDERS, "np"], prefixes=PREFIXES) & ONLY_ME)
 async def spotify_handler(client: Client, msg: Message):
     await msg.edit("🎧 <i>Получаю текущий трек...</i>")
     try:

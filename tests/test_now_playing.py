@@ -29,6 +29,17 @@ def lastfm_result(playing=True):
     return response({"recenttracks": {"track": [item]}})
 
 
+def librefm_result(playing=True):
+    item = {
+        "artist": {"#text": "A & B", "mbid": ""}, "name": "Song",
+        "url": "https://libre.fm/artist/A+%26+B/album/Record/track/Song",
+        "date": {"uts": "1797627818"},
+    }
+    if playing:
+        item["@attr"] = {"nowplaying": "true"}
+    return response({"recenttracks": {"track": item}})
+
+
 def spotify_result(playing=True):
     return response({
         "is_playing": playing,
@@ -111,8 +122,59 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("private-key", str(error.exception))
         self.get_token.assert_not_awaited()
 
+    async def test_librefm_direct_without_key_or_cover(self):
+        self.msg.command = ["librefm"]
+        self.config.NOW_PLAYING_PROVIDERS = ("spotify", "lastfm")
+        self.config.LIBREFM_USERNAME = "listener"
+        self.get.return_value = librefm_result()
+        await self.run_handler()
+        self.assertEqual(self.get.call_args.args[0], "https://libre.fm/2.0/")
+        self.assertEqual(self.get.call_args.kwargs["params"], {
+            "method": "user.getrecenttracks", "user": "listener", "limit": 1, "format": "json",
+        })
+        text = self.client.edit_message_text.await_args.kwargs["text"]
+        self.assertIn("A &amp; B — Song", text)
+        self.assertIn('<b>Libre.fm:</b> <a href="https://libre.fm/', text)
+        self.client.send_photo.assert_not_awaited()
+        self.get_token.assert_not_awaited()
+
+    async def test_librefm_default_fallback_and_separate_keys(self):
+        self.config.LIBREFM_USERNAME = "listener"
+        self.config.LIBREFM_API_KEY = "libre-key"
+        item = librefm_result().json()["recenttracks"]["track"]
+        self.get.side_effect = [
+            response(status=204), lastfm_result(False), response({"recenttracks": {"track": [item, {}]}}),
+        ]
+        self.assertEqual((await self.lookup()).provider, "Libre.fm")
+        _, lastfm, librefm = self.get.call_args_list
+        self.assertEqual(lastfm.kwargs["params"]["api_key"], "private-key")
+        self.assertEqual(librefm.kwargs["params"]["api_key"], "libre-key")
+
+    async def test_librefm_priority_and_idle_history(self):
+        self.config.LIBREFM_USERNAME = "listener"
+        self.config.NOW_PLAYING_PROVIDERS = ("librefm", "spotify")
+        self.get.side_effect = [librefm_result(), librefm_result(False), spotify_result()]
+        self.assertEqual((await self.lookup()).provider, "Libre.fm")
+        self.get_token.assert_not_awaited()
+        self.assertEqual((await self.lookup()).provider, "Spotify")
+
+    async def test_librefm_only_errors_and_empty_history(self):
+        self.config = SimpleNamespace(LIBREFM_USERNAME="listener")
+        self.get.side_effect = [
+            response({"recenttracks": {"@attr": {"totalPages": "0"}}}),
+            response({"error": {"code": "7", "#text": "Invalid resource specified"}}),
+            response({"error": {"code": "29"}}), requests.Timeout(),
+        ]
+        self.assertIsNone(await self.lookup())
+        for expected in ("не найден", "Слишком много", "Ошибка Libre.fm"):
+            with self.assertRaisesRegex(PlaybackError, expected):
+                await self.lookup("librefm")
+        self.get_token.assert_not_awaited()
+
     async def test_invalid_or_missing_config(self):
         self.config = SimpleNamespace()
+        with self.assertRaisesRegex(PlaybackError, "LIBREFM_USERNAME"):
+            await self.lookup("librefm")
         with self.assertRaisesRegex(PlaybackError, "LASTFM_API_KEY"):
             await self.lookup("lastfm")
         with self.assertRaisesRegex(PlaybackError, "Настройте"):
