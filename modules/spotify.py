@@ -1,19 +1,32 @@
-__MODULE__ = "Spotify 🎧"
-__HELP__ = "<code>.spotify</code> — Какой трек сейчас играет"
+__MODULE__ = "Spotify и Last.fm 🎧"
+__HELP__ = (
+    "<code>.spotify</code> — Какой трек сейчас играет в Spotify\n"
+    "<code>.lastfm</code> — Текущий трек Last.fm\n"
+    "<code>.np</code> — Текущий трек по приоритету из config.py"
+)
 
-import re
+import asyncio
+import html
 import json
+import re
 import urllib.parse
+
+import config
 import requests
 from pyrogram import Client, filters
 from pyrogram.types import Message
+from services.now_playing import PlaybackError, Track, current_track
 from utils import ONLY_ME, PREFIXES, spotify_get_access_token, link_emoji, spotify_emoji
 
-try:
-    import config
-    SONGLINK_API_KEY = getattr(config, "SONGLINK_API_KEY", None)
-except Exception:
-    SONGLINK_API_KEY = None
+SONGLINK_API_KEY = getattr(config, "SONGLINK_API_KEY", None)
+
+
+def search_links(encoded_query):
+    return {
+        "youtubeMusic": f"https://music.youtube.com/search?q={encoded_query}",
+        "yandex": f"https://music.yandex.ru/search?text={encoded_query}",
+        "soundcloud": f"https://soundcloud.com/search?q={encoded_query}",
+    }
 
 
 def get_music_links(spotify_url: str, name: str, artists: str):
@@ -41,7 +54,7 @@ def get_music_links(spotify_url: str, name: str, artists: str):
                         links[p] = p_info["url"]
                 return links, None
         except Exception as e:
-            print(f"Songlink API key error: {e}")
+            print(f"Songlink API key error: {type(e).__name__}")
 
     # 2. Извлечение ссылок из веб-страницы song.link
     try:
@@ -77,92 +90,81 @@ def get_music_links(spotify_url: str, name: str, artists: str):
             print(f"iTunes search error: {e}")
 
     # 4. Fallback-ссылки на поиск
-    if "youtubeMusic" not in links:
-        links["youtubeMusic"] = f"https://music.youtube.com/search?q={encoded_query}"
-    if "yandex" not in links:
-        links["yandex"] = f"https://music.yandex.ru/search?text={encoded_query}"
-    if "soundcloud" not in links:
-        links["soundcloud"] = f"https://soundcloud.com/search?q={encoded_query}"
+    for platform, url in search_links(encoded_query).items():
+        links.setdefault(platform, url)
 
     return links, fallback_thumbnail
 
 
-@Client.on_message(filters.command("spotify", prefixes=PREFIXES) & ONLY_ME)
-async def spotify_handler(client: Client, msg: Message):
-    await msg.edit("🎧 <i>Получаю текущий трек...</i>")
+def format_track(track: Track, links: dict) -> str:
+    icon = f'<emoji id="{spotify_emoji}">🎧</emoji>' if track.provider == "Spotify" else "🎧"
+    caption = (
+        f'{icon} <b>Сейчас играет:</b>\n'
+        f'<b>{html.escape(track.artists)} — {html.escape(track.name)}</b>\n\n'
+        f'<emoji id="{link_emoji}">🔗</emoji> <b>{track.provider}:</b> '
+        f'<a href="{html.escape(track.url)}">слушать</a>'
+    )
+    platforms = [
+        ("appleMusic", "Apple Music"),
+        ("yandex", "Яндекс Музыка"),
+        ("youtubeMusic", "YouTube Music"),
+        ("soundcloud", "SoundCloud"),
+    ]
+    added = False
+    for key, label in platforms:
+        url = links.get(key)
+        if url:
+            caption += f'\n<emoji id="{link_emoji}">🔗</emoji> <b>{label}:</b> <a href="{html.escape(url)}">слушать</a>'
+            added = True
 
-    try:
-        token = await spotify_get_access_token()
-        if not token:
-            await msg.edit("❌ Не получил access token.")
-            return
+    if not added:
+        caption += "\n\n<i>Другие платформы не найдены</i>"
+    return caption
 
-        headers = {"Authorization": f"Bearer {token}"}
-        r = requests.get("https://api.spotify.com/v1/me/player/currently-playing", headers=headers)
 
-        if r.status_code == 204:
-            await msg.edit("⏹ Сейчас ничего не играет.")
-            return
-
-        data = r.json()
-        track = data["item"]
-        name = track["name"]
-        artists = ", ".join(a["name"] for a in track["artists"])
-        spotify_url = track["external_urls"]["spotify"]
-
-        # Берём оригинальную обложку альбома из Spotify API
-        thumbnail_url = None
-        images = track.get("album", {}).get("images", [])
-        if images and "url" in images[0]:
-            thumbnail_url = images[0]["url"]
-
+async def send_track(client, msg, track: Track):
+    thumbnail = track.thumbnail
+    if track.provider == "Spotify":
         await msg.edit(f'<emoji id="{link_emoji}">🔗</emoji> <i>Ищу ссылки на других платформах...</i>')
+        links, fallback = await asyncio.to_thread(get_music_links, track.url, track.name, track.artists)
+        thumbnail = thumbnail or fallback
+    else:
+        links = search_links(urllib.parse.quote_plus(f"{track.artists} {track.name}"))
 
-        links, fallback_thumb = get_music_links(spotify_url, name, artists)
-        if not thumbnail_url and fallback_thumb:
-            thumbnail_url = fallback_thumb
-
-        caption = (
-            f'<emoji id="{spotify_emoji}">🎧</emoji> <b>Сейчас играет:</b>\n'
-            f'<b>{artists} — {name}</b>\n\n'
-            f'<emoji id="{link_emoji}">🔗</emoji> <b>Spotify:</b> <a href="{spotify_url}">слушать</a>'
-        )
-
-        platforms = [
-            ("appleMusic", "Apple Music"),
-            ("yandex", "Яндекс Музыка"),
-            ("youtubeMusic", "YouTube Music"),
-            ("soundcloud", "SoundCloud"),
-        ]
-
-        added = False
-        for platform_key, label in platforms:
-            url = links.get(platform_key)
-            if url:
-                caption += f'\n<emoji id="{link_emoji}">🔗</emoji> <b>{label}:</b> <a href="{url}">слушать</a>'
-                added = True
-
-        if not added:
-            caption += "\n\n<i>Другие платформы не найдены</i>"
-
-        if thumbnail_url:
-            thread_id = getattr(msg, "message_thread_id", None)
+    caption = format_track(track, links)
+    if thumbnail and thumbnail.startswith(("https://", "http://")):
+        try:
             await client.send_photo(
                 chat_id=msg.chat.id,
-                photo=thumbnail_url,
+                photo=thumbnail,
                 caption=caption,
                 disable_notification=True,
-                message_thread_id=thread_id
+                message_thread_id=getattr(msg, "message_thread_id", None),
             )
-            await msg.delete()
+        except Exception:
+            pass
         else:
-            await client.edit_message_text(
-                chat_id=msg.chat.id,
-                message_id=msg.id,
-                text=caption,
-                disable_web_page_preview=True
-            )
+            await msg.delete()
+            return
 
-    except Exception as e:
-        await msg.edit(f"❌ Ошибка Spotify: {e}")
+    await client.edit_message_text(
+        chat_id=msg.chat.id,
+        message_id=msg.id,
+        text=caption,
+        disable_web_page_preview=True,
+    )
 
+
+@Client.on_message(filters.command(["spotify", "lastfm", "np"], prefixes=PREFIXES) & ONLY_ME)
+async def spotify_handler(client: Client, msg: Message):
+    await msg.edit("🎧 <i>Получаю текущий трек...</i>")
+    try:
+        track = await current_track(msg.command[0].lower(), config, spotify_get_access_token)
+        if not track:
+            await msg.edit("⏹ Сейчас ничего не играет.")
+            return
+        await send_track(client, msg, track)
+    except PlaybackError as exc:
+        await msg.edit(f"❌ {exc}")
+    except Exception:
+        await msg.edit("❌ Не удалось показать текущий трек.")

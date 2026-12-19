@@ -33,9 +33,9 @@ except Exception:
 api_id = config.api_id
 api_hash = config.api_hash
 
-spotify_client_id = config.SPOTIFY_CLIENT_ID
-spotify_client_secret = config.SPOTIFY_CLIENT_SECRET
-spotify_refresh_token = config.SPOTIFY_REFRESH_TOKEN
+spotify_client_id = getattr(config, "SPOTIFY_CLIENT_ID", "")
+spotify_client_secret = getattr(config, "SPOTIFY_CLIENT_SECRET", "")
+spotify_refresh_token = getattr(config, "SPOTIFY_REFRESH_TOKEN", "")
 
 DEFAULT_CITY = config.DEFAULT_CITY
 
@@ -71,6 +71,8 @@ ONLY_ME = filters.me
 
 # --- 🛠 ХЕЛПЕРЫ ---
 async def spotify_get_access_token():
+    if not all((spotify_client_id, spotify_client_secret, spotify_refresh_token)):
+        return None
     url = "https://accounts.spotify.com/api/token"
     auth_str = f"{spotify_client_id}:{spotify_client_secret}"
     headers = {
@@ -80,8 +82,8 @@ async def spotify_get_access_token():
         "grant_type": "refresh_token",
         "refresh_token": spotify_refresh_token
     }
-    r = requests.post(url, headers=headers, data=data).json()
-    return r.get("access_token")
+    response = await asyncio.to_thread(requests.post, url, headers=headers, data=data, timeout=10)
+    return response.json().get("access_token")
 
 async def loading_effect(msg: Message, text="Загрузка", icon="⏳"):
     try:

@@ -64,6 +64,10 @@ AI_STREAM_DELAY = 1.2
 
 Для Spotify заполните `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET` и `SPOTIFY_REFRESH_TOKEN`. `SONGLINK_API_KEY` остаётся необязательным.
 
+Для Last.fm укажите `LASTFM_API_KEY` ([получить ключ](https://www.last.fm/api/account/create)) и `LASTFM_USERNAME` в `config.py`. Spotify для этого не нужен.
+
+По умолчанию `.np` проверяет сначала Spotify, затем Last.fm. Если сервис не настроен, недоступен или музыка не играет, команда проверяет следующий. Чтобы изменить порядок, задайте `NOW_PLAYING_PROVIDERS = ("lastfm", "spotify")`. Для одного сервиса укажите, например, `NOW_PLAYING_PROVIDERS = ("lastfm",)`. Команды `.spotify` и `.lastfm` работают независимо от порядка.
+
 Для расширенных данных `.ipi` можно задать `IPINFO_TOKEN` и `IPREGISTRY_KEY`. Локальные базы GeoLite2 подключаются через `MAXMIND_CITY_DB` и `MAXMIND_ASN_DB`; без этих параметров используются бесплатные RIPEstat и RDAP.
 
 ## Команды
@@ -83,6 +87,8 @@ AI_STREAM_DELAY = 1.2
 | `.usd` / `.ton` | Показать курсы валют. |
 | `.ping` / `.tcp` / `.udp` / `.http` / `.dns` | Проверить хост через Check-Host. |
 | `.spotify` | Показать текущий трек Spotify и ссылки на площадки. |
+| `.lastfm` | Показать текущий трек Last.fm. |
+| `.np` | Показать текущий трек первого активного сервиса. |
 | `.rand_anec` / `.poland` | Показать развлекательный текст. |
 | `.restart` | Перезапустить userbot. |
 
