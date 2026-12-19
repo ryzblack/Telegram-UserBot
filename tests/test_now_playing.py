@@ -138,9 +138,8 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.client.send_photo.assert_not_awaited()
         self.get_token.assert_not_awaited()
 
-    async def test_librefm_default_fallback_and_separate_keys(self):
+    async def test_default_fallback_sends_key_only_to_lastfm(self):
         self.config.LIBREFM_USERNAME = "listener"
-        self.config.LIBREFM_API_KEY = "libre-key"
         item = librefm_result().json()["recenttracks"]["track"]
         self.get.side_effect = [
             response(status=204), lastfm_result(False), response({"recenttracks": {"track": [item, {}]}}),
@@ -148,7 +147,8 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.lookup()).provider, "Libre.fm")
         _, lastfm, librefm = self.get.call_args_list
         self.assertEqual(lastfm.kwargs["params"]["api_key"], "private-key")
-        self.assertEqual(librefm.kwargs["params"]["api_key"], "libre-key")
+        self.assertNotIn("api_key", librefm.kwargs["params"])
+        self.assertEqual(librefm.kwargs["params"]["user"], "listener")
 
     async def test_librefm_priority_and_idle_history(self):
         self.config.LIBREFM_USERNAME = "listener"
@@ -163,10 +163,11 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.get.side_effect = [
             response({"recenttracks": {"@attr": {"totalPages": "0"}}}),
             response({"error": {"code": "7", "#text": "Invalid resource specified"}}),
+            response({"error": {"code": "6"}}),
             response({"error": {"code": "29"}}), requests.Timeout(),
         ]
         self.assertIsNone(await self.lookup())
-        for expected in ("не найден", "Слишком много", "Ошибка Libre.fm"):
+        for expected in ("не найден", "имя пользователя Libre.fm", "Слишком много", "Ошибка Libre.fm"):
             with self.assertRaisesRegex(PlaybackError, expected):
                 await self.lookup("librefm")
         self.get_token.assert_not_awaited()

@@ -20,9 +20,8 @@ SPOTIFY_REFRESH_TOKEN = "your_spotify_refresh_token_here"
 LASTFM_API_KEY = ""
 LASTFM_USERNAME = ""
 
-# Public Libre.fm profiles only need a username. Use a separate key if available.
+# Public Libre.fm profile for .librefm and .np
 LIBREFM_USERNAME = ""
-LIBREFM_API_KEY = ""
 NOW_PLAYING_PROVIDERS = ("spotify", "lastfm", "librefm")
 
 # Опционально: API-ключ Odesli / Songlink (если есть, иначе используется умный поиск и бесплатные API)

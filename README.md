@@ -66,7 +66,7 @@ AI_STREAM_DELAY = 1.2
 
 Для Last.fm укажите `LASTFM_API_KEY` ([получить ключ](https://www.last.fm/api/account/create)) и `LASTFM_USERNAME` в `config.py`. Spotify для этого не нужен.
 
-Для публичного профиля Libre.fm укажите `LIBREFM_USERNAME`. При наличии [ключа Libre.fm](https://libre.fm/api-keys.php) добавьте его в `LIBREFM_API_KEY`.
+Для публичного профиля Libre.fm достаточно указать `LIBREFM_USERNAME` в `config.py`.
 
 По умолчанию `.np` проверяет Spotify, Last.fm и Libre.fm в этом порядке. Если сервис не настроен, недоступен или музыка не играет, команда проверяет следующий. Если в `config.py` уже задан `NOW_PLAYING_PROVIDERS`, добавьте в него `"librefm"`, например `NOW_PLAYING_PROVIDERS = ("librefm", "spotify", "lastfm")`. Для одного сервиса укажите `NOW_PLAYING_PROVIDERS = ("librefm",)`. Команды `.spotify`, `.lastfm` и `.librefm` работают независимо от порядка.
 

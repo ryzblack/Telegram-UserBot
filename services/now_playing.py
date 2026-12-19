@@ -44,11 +44,12 @@ def spotify_track(token: str, include_paused: bool) -> Track | None:
     )
 
 
-def fm_track(provider: str, username: str, api_key: str) -> Track | None:
+def fm_track(provider: str, config) -> Track | None:
     label = PROVIDERS[provider]
+    username = config.LASTFM_USERNAME if provider == "lastfm" else config.LIBREFM_USERNAME
     params = {"method": "user.getrecenttracks", "user": username, "limit": 1, "format": "json"}
-    if api_key:
-        params["api_key"] = api_key
+    if provider == "lastfm":
+        params["api_key"] = config.LASTFM_API_KEY
     response = requests.get(
         FM_ENDPOINTS[provider],
         params=params,
@@ -63,6 +64,8 @@ def fm_track(provider: str, username: str, api_key: str) -> Track | None:
     if code == "7":
         raise PlaybackError(f"Пользователь {label} не найден.")
     if code in ("6", "10", "26"):
+        if provider == "librefm":
+            raise PlaybackError("Проверьте имя пользователя Libre.fm.")
         raise PlaybackError(f"Проверьте имя пользователя и API-ключ {label}.")
     if "error" in data:
         raise PlaybackError(f"Ошибка {label}. Повторите позже.")
@@ -123,9 +126,7 @@ async def current_track(command, config, get_token) -> Track | None:
                     raise PlaybackError("Не получил access token.")
                 track = await asyncio.to_thread(spotify_track, token, command == "spotify")
             else:
-                username = getattr(config, f"{provider.upper()}_USERNAME")
-                api_key = getattr(config, f"{provider.upper()}_API_KEY", "")
-                track = await asyncio.to_thread(fm_track, provider, username, api_key)
+                track = await asyncio.to_thread(fm_track, provider, config)
             if track:
                 return track
         except PlaybackError as exc:
