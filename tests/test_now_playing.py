@@ -148,21 +148,55 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.get.side_effect = [
             librefm_result(),
             response({"results": [itunes_song(artistName="Someone else"), itunes_song(trackName="Cover")]}),
+            response({"data": []}),
         ]
         await self.run_handler()
-        libre, search = self.get.call_args_list
+        libre, search, deezer = self.get.call_args_list
         self.assertEqual(libre.args[0], "https://libre.fm/2.0/")
         self.assertEqual(libre.kwargs["params"], {
             "method": "user.getrecenttracks", "user": "listener", "limit": 1, "format": "json",
         })
         self.assertEqual(search.args[0], "https://itunes.apple.com/search")
         self.assertEqual(search.kwargs["params"]["term"], "A & B Song")
+        self.assertEqual(deezer.args[0], "https://api.deezer.com/search")
         text = self.client.edit_message_text.await_args.kwargs["text"]
         self.assertIn("A &amp; B — Song", text)
         self.assertNotIn("libre.fm", text.lower())
         self.assertIn('<b>Spotify:</b> <a href="https://open.spotify.com/search/A%20%26%20B%20Song">найти</a>', text)
         self.client.send_photo.assert_not_awaited()
         self.get_token.assert_not_awaited()
+
+    async def test_librefm_deezer_cover_when_itunes_returns_no_results(self):
+        self.msg.command = ["librefm"]
+        self.config = SimpleNamespace(LIBREFM_USERNAME="listener")
+        artist, title = "Валентин Дядька", "Onlyfans Paradise"
+        item = librefm_result().json()["recenttracks"]["track"]
+        item.update(artist={"#text": artist}, name=title, album={"#text": title})
+        url = "https://cdn-images.dzcdn.net/images/cover/record/1000x1000.jpg"
+        song = {"title": title, "artist": {"name": artist}, "album": {"title": title, "cover_xl": url}}
+        self.get.side_effect = [
+            response({"recenttracks": {"track": item}}),
+            response({"resultCount": 0, "results": []}),
+            response({"data": [
+                dict(song, artist={"name": "Other"}),
+                dict(song, album={"title": "Compilation", "cover_big": "https://cdn-images.dzcdn.net/other.jpg"}),
+                song,
+            ]}),
+            cover_response(),
+        ]
+        await self.run_handler()
+        _, itunes, deezer, download = self.get.call_args_list
+        self.assertEqual(itunes.kwargs["params"]["country"], "RU")
+        self.assertEqual(deezer.kwargs["params"], {"q": f"{artist} {title}", "limit": 10})
+        self.assertEqual(download.args[0], url)
+        self.assertFalse(download.kwargs["allow_redirects"])
+        self.client.send_photo.assert_awaited_once()
+        sent = self.client.send_photo.await_args.kwargs
+        self.assertIn(f"{artist} — {title}", sent["caption"])
+        self.assertIn("<b>Spotify:</b>", sent["caption"])
+        self.assertNotIn("Apple Music", sent["caption"])
+        self.assertTrue(sent["photo"].closed)
+        self.msg.delete.assert_awaited_once()
 
     async def test_np_uploads_librefm_cover_from_matching_album(self):
         self.msg.command = ["np"]
@@ -189,6 +223,22 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.msg.delete.assert_awaited_once()
         self.client.edit_message_text.assert_not_awaited()
 
+    async def test_np_retries_smaller_deezer_cover_after_download_failure(self):
+        self.msg.command = ["np"]
+        self.config = SimpleNamespace(LIBREFM_USERNAME="listener")
+        album = {
+            "cover_xl": "https://cdn-images.dzcdn.net/large.jpg",
+            "cover_big": "https://cdn-images.dzcdn.net/small.jpg",
+        }
+        self.get.side_effect = [
+            librefm_result(), response({"results": [itunes_song()]}), requests.Timeout(), requests.Timeout(),
+            response({"data": [{"artist": {"name": "A & B"}, "title": "Song", "album": album}]}),
+            cover_response("text/html"), cover_response(),
+        ]
+        await self.run_handler()
+        self.assertEqual(self.get.call_args.args[0], album["cover_big"])
+        self.client.send_photo.assert_awaited_once()
+
     async def test_librefm_retries_original_artwork_size(self):
         self.msg.command = ["librefm"]
         self.config = SimpleNamespace(LIBREFM_USERNAME="listener")
@@ -203,9 +253,15 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.msg.command = ["librefm"]
         self.config = SimpleNamespace(LIBREFM_USERNAME="listener")
         for replies in (
-            [requests.Timeout()],
-            [response({"results": [itunes_song(artworkUrl100="https://untrusted.example/cover.jpg")]})],
-            [response({"results": [itunes_song()]}), requests.Timeout(), requests.Timeout()],
+            [requests.Timeout(), requests.Timeout()],
+            [response({"results": [itunes_song(artworkUrl100="https://untrusted.example/cover.jpg")]}),
+             response({"data": [None, {"album": None}]})],
+            [response({"results": [itunes_song()]}), requests.Timeout(), requests.Timeout(),
+             response({"error": {"code": 4}})],
+            [response({"results": []}), response({"data": [
+                {"artist": {"name": "A & B"}, "title": "Song (Live)",
+                 "album": {"cover_big": "https://cdn-images.dzcdn.net/live.jpg"}},
+            ]})],
         ):
             self.get.side_effect = [librefm_result(), *replies]
             self.client.edit_message_text.reset_mock()
@@ -290,7 +346,9 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.msg.command = ["lastfm"]
         self.get.side_effect = [lastfm_result(), requests.Timeout()]
         self.client.send_photo.side_effect = RuntimeError("unavailable image")
-        await self.run_handler()
+        with patch("builtins.print") as log:
+            await self.run_handler()
+        log.assert_called_once_with("Cover upload failed (Last.fm): RuntimeError")
         text = self.client.edit_message_text.await_args.kwargs["text"]
         self.assertIn("A &amp; B — &lt;Title&gt;", text)
         self.assertNotIn("last.fm", text.lower())
@@ -309,7 +367,7 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         single = dict(song, album={"name": "Single"}, external_urls={"spotify": "https://open.spotify.com/track/single"})
         self.get.side_effect = [
             response(status=204), librefm_result(), response({"tracks": {"items": [single, song]}}),
-            response({"results": []}),
+            response({"results": []}), response({"data": []}),
         ]
         await self.run_handler()
         self.get_token.assert_awaited_once()

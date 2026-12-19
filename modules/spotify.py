@@ -19,7 +19,7 @@ import requests
 from pyrogram import Client, filters
 from pyrogram.types import Message
 from services.now_playing import (
-    PROVIDERS, PlaybackError, Track, current_track, itunes_cover, itunes_songs,
+    PROVIDERS, PlaybackError, Track, current_track, find_cover, itunes_songs,
     spotify_configured, spotify_track_url,
 )
 from utils import ONLY_ME, PREFIXES, spotify_get_access_token, link_emoji, spotify_emoji
@@ -139,7 +139,7 @@ async def send_track(client, msg, track: Track):
     else:
         links = search_links(urllib.parse.quote_plus(f"{track.artists} {track.name}"))
         if not thumbnail:
-            data, apple_url = await asyncio.to_thread(itunes_cover, track)
+            data, apple_url = await asyncio.to_thread(find_cover, track)
             if data:
                 thumbnail = BytesIO(data)
                 thumbnail.name = "cover.jpg"
@@ -156,8 +156,8 @@ async def send_track(client, msg, track: Track):
                 disable_notification=True,
                 message_thread_id=getattr(msg, "message_thread_id", None),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Cover upload failed ({track.provider}): {type(exc).__name__}")
         else:
             await msg.delete()
             return

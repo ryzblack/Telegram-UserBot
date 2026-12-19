@@ -87,20 +87,24 @@ def fm_track(provider: str, config) -> Track | None:
     return Track(label, item["name"], item["artist"]["#text"], None, cover, album_name)
 
 
-def itunes_songs(artists: str, name: str, *, limit=1, country="US") -> list:
+def _search_results(url: str, params: dict, key: str) -> list:
     try:
-        response = requests.get(
-            "https://itunes.apple.com/search",
-            params={"term": f"{artists} {name}", "entity": "song", "limit": limit, "country": country},
-            timeout=5,
-        )
+        response = requests.get(url, params=params, timeout=5)
         response.raise_for_status()
-        results = response.json().get("results")
+        results = response.json().get(key)
         if not isinstance(results, list):
             return []
         return [song for song in results if isinstance(song, dict)]
     except (requests.RequestException, ValueError, AttributeError):
         return []
+
+
+def itunes_songs(artists: str, name: str, *, limit=1, country="US") -> list:
+    return _search_results(
+        "https://itunes.apple.com/search",
+        {"term": f"{artists} {name}", "entity": "song", "limit": limit, "country": country},
+        "results",
+    )
 
 
 def _music_key(value: str) -> str:
@@ -132,33 +136,52 @@ def spotify_track_url(track: Track, token: str) -> str | None:
     return first
 
 
-def itunes_cover(track: Track) -> tuple[bytes | None, str | None]:
+def find_cover(track: Track) -> tuple[bytes | None, str | None]:
     # The US storefront often transliterates Cyrillic artist names.
     country = "RU" if re.search("[а-яё]", track.artists, re.I) else "US"
     songs = itunes_songs(track.artists, track.name, limit=10, country=country)
+    match = _matching_release(track, (
+        (song.get("artistName"), song.get("trackName"), song.get("collectionName"), song)
+        for song in songs
+        if isinstance(song.get("artworkUrl100"), str) and song["artworkUrl100"]
+    ))
+    if match:
+        url = match["artworkUrl100"]
+        image = _download_artwork(url.replace("/100x100bb.", "/600x600bb."), url)
+        if image:
+            return image, match.get("trackViewUrl")
+
+    songs = _search_results(
+        "https://api.deezer.com/search", {"q": f"{track.artists} {track.name}", "limit": 10}, "data"
+    )
+    album = _matching_release(track, (
+        (song["artist"].get("name"), song.get("title"), song["album"].get("title"), song["album"])
+        for song in songs
+        if isinstance(song.get("artist"), dict) and isinstance(song.get("album"), dict)
+        and (song["album"].get("cover_xl") or song["album"].get("cover_big"))
+    ))
+    if album:
+        return _download_artwork(album.get("cover_xl"), album.get("cover_big")), None
+    return None, None
+
+
+def _matching_release(track: Track, candidates) -> dict | None:
     artist, title, album = _music_key(track.artists), _music_key(track.name), _music_key(track.album)
     match = None
-    for song in songs:
-        if not isinstance(song.get("artworkUrl100"), str):
+    for singer, name, release, result in candidates:
+        if _music_key(singer) != artist or _music_key(name) != title:
             continue
-        if _music_key(song.get("artistName")) != artist or _music_key(song.get("trackName")) != title:
-            continue
+        if album and _music_key(release) == album:
+            return result
         if match is None:
-            match = song
-        if album and _music_key(song.get("collectionName")) == album:
-            match = song
-            break
-    if not match:
-        return None, None
-
-    return _download_artwork(match["artworkUrl100"]), match.get("trackViewUrl")
+            match = result
+    return match
 
 
-def _download_artwork(url: str) -> bytes | None:
-    if not re.match(r"https://[a-z0-9.-]+\.mzstatic\.com/", url):
-        return None
-    large = url.replace("/100x100bb.", "/600x600bb.")
-    for candidate in dict.fromkeys((large, url)):
+def _download_artwork(*urls: str | None) -> bytes | None:
+    for candidate in dict.fromkeys(url for url in urls if isinstance(url, str)):
+        if not re.match(r"https://[a-z0-9.-]+\.(?:mzstatic\.com|dzcdn\.net)/", candidate):
+            continue
         try:
             with requests.get(candidate, timeout=5, stream=True, allow_redirects=False) as response:
                 if response.status_code != 200 or not response.headers.get("Content-Type", "").startswith("image/"):
