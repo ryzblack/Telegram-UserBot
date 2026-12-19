@@ -1,4 +1,5 @@
 import asyncio
+import re
 from dataclasses import dataclass
 
 import requests
@@ -9,6 +10,7 @@ FM_ENDPOINTS = {
     "lastfm": "https://ws.audioscrobbler.com/2.0/",
     "librefm": "https://libre.fm/2.0/",
 }
+MAX_COVER_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,7 @@ class Track:
     artists: str
     url: str
     thumbnail: str | None
+    album: str = ""
 
 
 class PlaybackError(Exception):
@@ -79,7 +82,72 @@ def fm_track(provider: str, config) -> Track | None:
         return None
     images = item.get("image") or []
     cover = next((image["#text"] for image in reversed(images) if image.get("#text")), None)
-    return Track(label, item["name"], item["artist"]["#text"], item["url"], cover)
+    album = item.get("album") or {}
+    album_name = album.get("#text", "") if isinstance(album, dict) else album
+    return Track(label, item["name"], item["artist"]["#text"], item["url"], cover, album_name)
+
+
+def itunes_songs(artists: str, name: str, *, limit=1, country="US") -> list:
+    try:
+        response = requests.get(
+            "https://itunes.apple.com/search",
+            params={"term": f"{artists} {name}", "entity": "song", "limit": limit, "country": country},
+            timeout=5,
+        )
+        response.raise_for_status()
+        results = response.json().get("results")
+        if not isinstance(results, list):
+            return []
+        return [song for song in results if isinstance(song, dict)]
+    except (requests.RequestException, ValueError, AttributeError):
+        return []
+
+
+def _music_key(value: str) -> str:
+    return " ".join(re.findall(r"\w+", value.casefold())) if isinstance(value, str) else ""
+
+
+def itunes_cover(track: Track) -> tuple[bytes | None, str | None]:
+    # The US storefront often transliterates Cyrillic artist names.
+    country = "RU" if re.search("[а-яё]", track.artists, re.I) else "US"
+    songs = itunes_songs(track.artists, track.name, limit=10, country=country)
+    artist, title, album = _music_key(track.artists), _music_key(track.name), _music_key(track.album)
+    match = None
+    for song in songs:
+        if not isinstance(song.get("artworkUrl100"), str):
+            continue
+        if _music_key(song.get("artistName")) != artist or _music_key(song.get("trackName")) != title:
+            continue
+        if match is None:
+            match = song
+        if album and _music_key(song.get("collectionName")) == album:
+            match = song
+            break
+    if not match:
+        return None, None
+
+    return _download_artwork(match["artworkUrl100"]), match.get("trackViewUrl")
+
+
+def _download_artwork(url: str) -> bytes | None:
+    if not re.match(r"https://[a-z0-9.-]+\.mzstatic\.com/", url):
+        return None
+    large = url.replace("/100x100bb.", "/600x600bb.")
+    for candidate in dict.fromkeys((large, url)):
+        try:
+            with requests.get(candidate, timeout=5, stream=True, allow_redirects=False) as response:
+                if response.status_code != 200 or not response.headers.get("Content-Type", "").startswith("image/"):
+                    continue
+                data = bytearray()
+                for chunk in response.iter_content(64 * 1024):
+                    data.extend(chunk)
+                    if len(data) > MAX_COVER_BYTES:
+                        break
+                if 0 < len(data) <= MAX_COVER_BYTES:
+                    return bytes(data)
+        except requests.RequestException:
+            continue
+    return None
 
 
 def provider_order(command, config):

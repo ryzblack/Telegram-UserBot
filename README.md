@@ -85,6 +85,8 @@ AI_STREAM_DELAY = 1.2
 
 Для публичного профиля Libre.fm достаточно указать `LIBREFM_USERNAME` в `config.py`.
 
+Если Libre.fm или Last.fm не вернул обложку, бот ищет её в iTunes по исполнителю и названию трека. Если совпадения нет, бот отправляет текст со ссылками.
+
 По умолчанию `.np` проверяет Spotify, Last.fm и Libre.fm в этом порядке. Если сервис не настроен, недоступен или музыка не играет, команда проверяет следующий. Если в `config.py` уже задан `NOW_PLAYING_PROVIDERS`, добавьте в него `"librefm"`, например `NOW_PLAYING_PROVIDERS = ("librefm", "spotify", "lastfm")`. Для одного сервиса укажите `NOW_PLAYING_PROVIDERS = ("librefm",)`. Команды `.spotify`, `.lastfm` и `.librefm` работают независимо от порядка.
 
 Для расширенных данных `.ipi` можно задать `IPINFO_TOKEN` и `IPREGISTRY_KEY`. Локальные базы GeoLite2 подключаются через `MAXMIND_CITY_DB` и `MAXMIND_ASN_DB`; без этих параметров используются бесплатные RIPEstat и RDAP.

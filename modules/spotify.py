@@ -11,12 +11,13 @@ import html
 import json
 import re
 import urllib.parse
+from io import BytesIO
 
 import config
 import requests
 from pyrogram import Client, filters
 from pyrogram.types import Message
-from services.now_playing import PROVIDERS, PlaybackError, Track, current_track
+from services.now_playing import PROVIDERS, PlaybackError, Track, current_track, itunes_cover, itunes_songs
 from utils import ONLY_ME, PREFIXES, spotify_get_access_token, link_emoji, spotify_emoji
 
 SONGLINK_API_KEY = getattr(config, "SONGLINK_API_KEY", None)
@@ -82,13 +83,9 @@ def get_music_links(spotify_url: str, name: str, artists: str):
 
     # 3. Apple Music через iTunes Search API
     if "appleMusic" not in links:
-        try:
-            itunes_url = f"https://itunes.apple.com/search?term={encoded_query}&entity=song&limit=1"
-            it_r = requests.get(itunes_url, timeout=5).json()
-            if it_r.get("resultCount", 0) > 0:
-                links["appleMusic"] = it_r["results"][0]["trackViewUrl"]
-        except Exception as e:
-            print(f"iTunes search error: {e}")
+        songs = itunes_songs(artists, name)
+        if songs and songs[0].get("trackViewUrl"):
+            links["appleMusic"] = songs[0]["trackViewUrl"]
 
     # 4. Fallback-ссылки на поиск
     for platform, url in search_links(encoded_query).items():
@@ -131,9 +128,16 @@ async def send_track(client, msg, track: Track):
         thumbnail = thumbnail or fallback
     else:
         links = search_links(urllib.parse.quote_plus(f"{track.artists} {track.name}"))
+        if not thumbnail:
+            data, apple_url = await asyncio.to_thread(itunes_cover, track)
+            if data:
+                thumbnail = BytesIO(data)
+                thumbnail.name = "cover.jpg"
+                if apple_url:
+                    links["appleMusic"] = apple_url
 
     caption = format_track(track, links)
-    if thumbnail and thumbnail.startswith(("https://", "http://")):
+    if isinstance(thumbnail, BytesIO) or (thumbnail and thumbnail.startswith(("https://", "http://"))):
         try:
             await client.send_photo(
                 chat_id=msg.chat.id,
@@ -147,6 +151,9 @@ async def send_track(client, msg, track: Track):
         else:
             await msg.delete()
             return
+        finally:
+            if isinstance(thumbnail, BytesIO):
+                thumbnail.close()
 
     await client.edit_message_text(
         chat_id=msg.chat.id,
