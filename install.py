@@ -14,7 +14,9 @@ try:
     import aiohttp
 except ImportError:
     print("❌ Не установлены необходимые библиотеки (Pyrofork, aiohttp и др.).")
-    print("Установите зависимости командой: pip install -r requirements.txt")
+    print("Для локального запуска создайте .venv по инструкции в README.md и выполните:")
+    print(".venv/bin/python -m pip install -r requirements.txt")
+    print("При использовании Docker Compose пересоберите образ командой docker compose build.")
     sys.exit(1)
 
 if not hasattr(config, "api_id") or not hasattr(config, "api_hash"):
@@ -76,7 +78,7 @@ try:
     app.start()
     print("\n" + "-" * 50)
     print("✅ Сессия успешно создана! Файл 'my_userbot.session' сохранён в папке проекта.")
-    print("Вы можете запустить юзербота вручную командой: python main.py")
+    print(f"Для ручного запуска используйте {sys.executable} main.py")
     app.stop()
     
     generate_systemd_service()

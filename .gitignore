@@ -1,4 +1,5 @@
 config.py
+.venv/
 modules/vpn.py
 my_userbot.session
 .pending_modules/

@@ -23,27 +23,44 @@ Telegram-userbot на Python и Pyrofork. Команды хранятся в о�
 
 ## Установка
 
-Нужен Python 3.10 или новее.
+Для первой установки склонируйте репозиторий и создайте конфигурацию. Если у вас уже есть копия проекта, перейдите к [обновлению](#обновление).
 
 ```bash
-git clone https://github.com/Zover1337/Telegram-UserBot
+git clone https://github.com/ryzblack/Telegram-UserBot.git
 cd Telegram-UserBot
-python3 -m pip install -r requirements.txt
 cp config.example.py config.py
 ```
 
 Заполните `api_id` и `api_hash` в `config.py`. Получить их можно на [my.telegram.org](https://my.telegram.org/apps).
 
-Создайте Telegram-сессию:
+Для запуска в контейнере перейдите к [Docker Compose](#docker-compose). Python и pip на хосте для этого не нужны.
+
+### Локальный запуск и systemd
+
+Нужен Python 3.10 или новее. В Debian и Ubuntu следующие пакеты добавят поддержку виртуальных окружений и инструменты для сборки TgCrypto.
 
 ```bash
-python3 install.py
+sudo apt update
+sudo apt install python3 python3-venv python3-dev gcc libc6-dev
 ```
 
-Скрипт предложит создать unit-файл systemd. Для обычного запуска используйте:
+Создайте окружение в корне проекта и установите зависимости в него.
 
 ```bash
-python3 main.py
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+```
+
+При первом запуске авторизуйтесь в Telegram через установочный скрипт.
+
+```bash
+.venv/bin/python install.py
+```
+
+Скрипт предложит создать unit-файл systemd с путём к Python из `.venv`. Если запускаете бота вручную, используйте тот же интерпретатор.
+
+```bash
+.venv/bin/python main.py
 ```
 
 ## Конфигурация
@@ -110,33 +127,51 @@ AI_STREAM_DELAY = 1.2
 
 ## Обновление
 
+Выполняйте команды из корня проекта. Сохраните существующие `config.py` и `my_userbot.session`. Для контейнера используйте [обновление через Docker Compose](#обновление-через-docker-compose).
+
+### Локальный запуск и служба systemd
+
+Ошибка `/usr/bin/python3: No module named pip` означает, что у системного Python нет модуля pip. Используйте Python проекта. Если `.venv` ещё нет, один раз установите пакеты из [инструкции для локального запуска](#локальный-запуск-и-systemd) и выполните `python3 -m venv .venv`. Активировать окружение не требуется.
+
 ```bash
-git pull
-python3 -m pip install -U -r requirements.txt
+git pull --ff-only
+.venv/bin/python -m pip install -U -r requirements.txt
 ```
 
-После обновления выполните `.restart` или `sudo systemctl restart userbot`.
+При ручном запуске выполните `.restart`. Если впервые переходите на `.venv`, остановите старый процесс и запустите `.venv/bin/python main.py`.
 
-Не заменяйте `config.py` и `*.session`.
+Для systemd проверьте `ExecStart` командой `systemctl cat userbot`. При переходе на `.venv` замените путь к интерпретатору в unit-файле на абсолютный путь к `.venv/bin/python` и выполните `sudo systemctl daemon-reload`. После обновления перезапустите службу командой `sudo systemctl restart userbot`.
 
 ## Docker Compose
 
+### Первый запуск
+
+Установите Docker с поддержкой `docker compose` и заполните `config.py` по [инструкции выше](#установка). Остановите другие экземпляры бота с этой сессией. Если уже есть рабочая сессия `my_userbot.session`, пропустите команду с `install.py`.
+
 ```bash
-cp config.example.py config.py
 docker compose build
 docker compose run --rm userbot python install.py
-docker compose up -d
 ```
 
-На вопрос о systemd во время контейнерной авторизации ответьте `n`.
+На вопрос о systemd ответьте `n`. Затем запустите контейнер и проверьте журнал.
 
 ```bash
-docker compose logs -f
-docker compose restart
-docker compose down
+docker compose up -d userbot
+docker compose ps
+docker compose logs -f userbot
 ```
 
-Проект монтируется в `/app`, поэтому `config.py`, сессия и установленные модули сохраняются на хосте.
+### Обновление через Docker Compose
+
+```bash
+git pull --ff-only
+docker compose up -d --build --force-recreate userbot
+docker compose logs --tail=50 userbot
+```
+
+Зависимости устанавливаются при сборке образа. Флаг `--force-recreate` перезапускает бота, даже если изменились только файлы в смонтированной папке `/app`. Конфигурация, сессия и установленные модули остаются на хосте.
+
+После правки только `config.py` достаточно `docker compose restart userbot`. Для остановки и удаления контейнера выполните `docker compose down`.
 
 ## Spotify Refresh Token
 
