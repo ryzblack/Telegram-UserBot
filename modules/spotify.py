@@ -11,13 +11,17 @@ import html
 import json
 import re
 import urllib.parse
+from dataclasses import replace
 from io import BytesIO
 
 import config
 import requests
 from pyrogram import Client, filters
 from pyrogram.types import Message
-from services.now_playing import PROVIDERS, PlaybackError, Track, current_track, itunes_cover, itunes_songs
+from services.now_playing import (
+    PROVIDERS, PlaybackError, Track, current_track, itunes_cover, itunes_songs,
+    spotify_configured, spotify_track_url,
+)
 from utils import ONLY_ME, PREFIXES, spotify_get_access_token, link_emoji, spotify_emoji
 
 SONGLINK_API_KEY = getattr(config, "SONGLINK_API_KEY", None)
@@ -96,11 +100,17 @@ def get_music_links(spotify_url: str, name: str, artists: str):
 
 def format_track(track: Track, links: dict) -> str:
     icon = f'<emoji id="{spotify_emoji}">🎧</emoji>' if track.provider == "Spotify" else "🎧"
+    spotify_url = track.spotify_url
+    action = "слушать"
+    if not spotify_url:
+        query = urllib.parse.quote(f"{track.artists} {track.name}", safe="")
+        spotify_url = f"https://open.spotify.com/search/{query}"
+        action = "найти"
     caption = (
         f'{icon} <b>Сейчас играет:</b>\n'
         f'<b>{html.escape(track.artists)} — {html.escape(track.name)}</b>\n\n'
-        f'<emoji id="{link_emoji}">🔗</emoji> <b>{track.provider}:</b> '
-        f'<a href="{html.escape(track.url)}">слушать</a>'
+        f'<emoji id="{link_emoji}">🔗</emoji> <b>Spotify:</b> '
+        f'<a href="{html.escape(spotify_url)}">{action}</a>'
     )
     platforms = [
         ("appleMusic", "Apple Music"),
@@ -124,7 +134,7 @@ async def send_track(client, msg, track: Track):
     thumbnail = track.thumbnail
     if track.provider == "Spotify":
         await msg.edit(f'<emoji id="{link_emoji}">🔗</emoji> <i>Ищу ссылки на других платформах...</i>')
-        links, fallback = await asyncio.to_thread(get_music_links, track.url, track.name, track.artists)
+        links, fallback = await asyncio.to_thread(get_music_links, track.spotify_url, track.name, track.artists)
         thumbnail = thumbnail or fallback
     else:
         links = search_links(urllib.parse.quote_plus(f"{track.artists} {track.name}"))
@@ -166,11 +176,27 @@ async def send_track(client, msg, track: Track):
 @Client.on_message(filters.command([*PROVIDERS, "np"], prefixes=PREFIXES) & ONLY_ME)
 async def spotify_handler(client: Client, msg: Message):
     await msg.edit("🎧 <i>Получаю текущий трек...</i>")
+    token_task = None
+
+    async def get_token():
+        nonlocal token_task
+        if token_task is None:
+            token_task = asyncio.create_task(spotify_get_access_token())
+        return await token_task
+
     try:
-        track = await current_track(msg.command[0].lower(), config, spotify_get_access_token)
+        track = await current_track(msg.command[0].lower(), config, get_token)
         if not track:
             await msg.edit("⏹ Сейчас ничего не играет.")
             return
+        if not track.spotify_url and spotify_configured(config):
+            try:
+                token = await get_token()
+                if token:
+                    url = await asyncio.to_thread(spotify_track_url, track, token)
+                    track = replace(track, spotify_url=url)
+            except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+                pass
         await send_track(client, msg, track)
     except PlaybackError as exc:
         await msg.edit(f"❌ {exc}")

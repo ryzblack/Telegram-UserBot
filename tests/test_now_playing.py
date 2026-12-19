@@ -142,6 +142,7 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_librefm_direct_without_key_or_cover(self):
         self.msg.command = ["librefm"]
+        self.config.SPOTIFY_CLIENT_ID = ""
         self.config.NOW_PLAYING_PROVIDERS = ("spotify", "lastfm")
         self.config.LIBREFM_USERNAME = "listener"
         self.get.side_effect = [
@@ -158,7 +159,8 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(search.kwargs["params"]["term"], "A & B Song")
         text = self.client.edit_message_text.await_args.kwargs["text"]
         self.assertIn("A &amp; B — Song", text)
-        self.assertIn('<b>Libre.fm:</b> <a href="https://libre.fm/', text)
+        self.assertNotIn("libre.fm", text.lower())
+        self.assertIn('<b>Spotify:</b> <a href="https://open.spotify.com/search/A%20%26%20B%20Song">найти</a>', text)
         self.client.send_photo.assert_not_awaited()
         self.get_token.assert_not_awaited()
 
@@ -180,7 +182,8 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(uploads, [b"jpegdata"])
         sent = self.client.send_photo.await_args.kwargs
         self.assertEqual(sent["message_thread_id"], 3)
-        self.assertIn("<b>Libre.fm:</b>", sent["caption"])
+        self.assertNotIn("libre.fm", sent["caption"].lower())
+        self.assertIn("<b>Spotify:</b>", sent["caption"])
         self.assertIn("https://music.apple.com/album/record", sent["caption"])
         self.assertTrue(sent["photo"].closed)
         self.msg.delete.assert_awaited_once()
@@ -188,7 +191,7 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_librefm_retries_original_artwork_size(self):
         self.msg.command = ["librefm"]
-        self.config.LIBREFM_USERNAME = "listener"
+        self.config = SimpleNamespace(LIBREFM_USERNAME="listener")
         self.get.side_effect = [
             librefm_result(), response({"results": [itunes_song()]}), cover_response("text/html"), cover_response(),
         ]
@@ -198,7 +201,7 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_librefm_artwork_failures_keep_text(self):
         self.msg.command = ["librefm"]
-        self.config.LIBREFM_USERNAME = "listener"
+        self.config = SimpleNamespace(LIBREFM_USERNAME="listener")
         for replies in (
             [requests.Timeout()],
             [response({"results": [itunes_song(artworkUrl100="https://untrusted.example/cover.jpg")]})],
@@ -285,12 +288,52 @@ class NowPlayingTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_lastfm_text_fallback_and_html_escaping(self):
         self.msg.command = ["lastfm"]
-        self.get.return_value = lastfm_result()
+        self.get.side_effect = [lastfm_result(), requests.Timeout()]
         self.client.send_photo.side_effect = RuntimeError("unavailable image")
         await self.run_handler()
-        self.get.assert_called_once()
         text = self.client.edit_message_text.await_args.kwargs["text"]
         self.assertIn("A &amp; B — &lt;Title&gt;", text)
-        self.assertIn("<b>Last.fm:</b>", text)
+        self.assertNotIn("last.fm", text.lower())
+        self.assertIn('https://open.spotify.com/search/A%20%26%20B%20%3CTitle%3E', text)
         self.assertIn("https://music.youtube.com/search?q=A+%26+B+%3CTitle%3E", text)
         self.msg.delete.assert_not_called()
+
+    async def test_np_links_matching_spotify_album_after_idle_playback(self):
+        self.msg.command = ["np"]
+        self.config.LIBREFM_USERNAME = "listener"
+        self.config.NOW_PLAYING_PROVIDERS = ("spotify", "librefm")
+        song = {
+            "artists": [{"name": "A & B"}], "name": "Song", "album": {"name": "Record"},
+            "external_urls": {"spotify": "https://open.spotify.com/track/record"},
+        }
+        single = dict(song, album={"name": "Single"}, external_urls={"spotify": "https://open.spotify.com/track/single"})
+        self.get.side_effect = [
+            response(status=204), librefm_result(), response({"tracks": {"items": [single, song]}}),
+            response({"results": []}),
+        ]
+        await self.run_handler()
+        self.get_token.assert_awaited_once()
+        search = self.get.call_args_list[2]
+        self.assertEqual(search.args[0], "https://api.spotify.com/v1/search")
+        self.assertEqual(search.kwargs["headers"], {"Authorization": "Bearer token"})
+        text = self.client.edit_message_text.await_args.kwargs["text"]
+        self.assertIn('<b>Spotify:</b> <a href="https://open.spotify.com/track/record">слушать</a>', text)
+        self.assertNotIn("libre.fm", text.lower())
+
+    async def test_lastfm_cover_uses_spotify_link_only_for_matching_recording(self):
+        self.msg.command = ["lastfm"]
+        song = {
+            "artists": [{"name": "A & B"}], "name": "<Title>",
+            "external_urls": {"spotify": "https://open.spotify.com/track/id"},
+        }
+        for item, expected in (
+            (song, "track/id"),
+            (dict(song, name="Title (Live)"), "search/"),
+            (dict(song, artists=[{"name": "Other"}]), "search/"),
+        ):
+            self.get.side_effect = [lastfm_result(), response({"tracks": {"items": [item]}})]
+            self.client.send_photo.reset_mock()
+            await self.run_handler()
+            caption = self.client.send_photo.await_args.kwargs["caption"]
+            self.assertIn(f'https://open.spotify.com/{expected}', caption)
+            self.assertNotIn("last.fm", caption.lower())

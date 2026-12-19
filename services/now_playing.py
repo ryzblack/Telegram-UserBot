@@ -18,7 +18,7 @@ class Track:
     provider: str
     name: str
     artists: str
-    url: str
+    spotify_url: str | None
     thumbnail: str | None
     album: str = ""
 
@@ -84,7 +84,7 @@ def fm_track(provider: str, config) -> Track | None:
     cover = next((image["#text"] for image in reversed(images) if image.get("#text")), None)
     album = item.get("album") or {}
     album_name = album.get("#text", "") if isinstance(album, dict) else album
-    return Track(label, item["name"], item["artist"]["#text"], item["url"], cover, album_name)
+    return Track(label, item["name"], item["artist"]["#text"], None, cover, album_name)
 
 
 def itunes_songs(artists: str, name: str, *, limit=1, country="US") -> list:
@@ -105,6 +105,31 @@ def itunes_songs(artists: str, name: str, *, limit=1, country="US") -> list:
 
 def _music_key(value: str) -> str:
     return " ".join(re.findall(r"\w+", value.casefold())) if isinstance(value, str) else ""
+
+
+def spotify_track_url(track: Track, token: str) -> str | None:
+    response = requests.get(
+        "https://api.spotify.com/v1/search",
+        headers={"Authorization": f"Bearer {token}"},
+        params={"q": f"track:{track.name} artist:{track.artists}", "type": "track", "limit": 10},
+        timeout=5,
+    )
+    response.raise_for_status()
+    artist, title, album = _music_key(track.artists), _music_key(track.name), _music_key(track.album)
+    first = None
+    for item in response.json()["tracks"]["items"]:
+        if not item or item.get("is_playable") is False or _music_key(item.get("name")) != title:
+            continue
+        artists = [_music_key(a["name"]) for a in item["artists"]]
+        if artist not in artists and artist != " ".join(artists):
+            continue
+        url = item.get("external_urls", {}).get("spotify")
+        if not url or not url.startswith("https://open.spotify.com/track/"):
+            continue
+        if not album or _music_key(item.get("album", {}).get("name")) == album:
+            return url
+        first = first or url
+    return first
 
 
 def itunes_cover(track: Track) -> tuple[bytes | None, str | None]:
@@ -150,6 +175,12 @@ def _download_artwork(url: str) -> bytes | None:
     return None
 
 
+def spotify_configured(config):
+    fields = ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SPOTIFY_REFRESH_TOKEN")
+    credentials = [getattr(config, field, "") for field in fields]
+    return all(value and not value.startswith("your_spotify_") for value in credentials)
+
+
 def provider_order(command, config):
     if command == "spotify":
         return ("spotify",)
@@ -171,10 +202,8 @@ def provider_order(command, config):
     ):
         raise PlaybackError("Проверьте NOW_PLAYING_PROVIDERS в config.py.")
 
-    fields = ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET", "SPOTIFY_REFRESH_TOKEN")
-    credentials = [getattr(config, field, "") for field in fields]
     configured = {
-        "spotify": all(value and not value.startswith("your_spotify_") for value in credentials),
+        "spotify": spotify_configured(config),
         "lastfm": lastfm_enabled,
         "librefm": librefm_enabled,
     }
