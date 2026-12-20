@@ -22,6 +22,7 @@ from weakref import WeakValueDictionary
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
+from services.ai_markdown import render_answer
 from services.ai_memory import Memory
 from services.antigravity import AIError, EXCHANGE, LEVELS, model_name, request
 from utils import ONLY_ME, PREFIXES
@@ -185,14 +186,12 @@ async def send_answer(client, msg, question, result, effort):
     footer = f"\n\n{GEMINI} {escape(model)} · {effort}"
     if tokens is not None:
         footer += f" · ⚡ {tokens} ток."
-    answer = result["text"]
-    for i in range(0, len(answer), 1600):
-        chunk = escape(answer[i:i + 1600])
-        chunk = re.sub(r"(?<!`)`([^`\n]+)`(?!`)", r"<code>\1</code>", chunk)
-        if i == 0:
-            chunk = header + chunk
-        if i + 1600 >= len(answer):
-            chunk += footer
+    chunks = await asyncio.to_thread(render_answer, result["text"])
+    if not chunks:
+        raise AIError("Antigravity вернул пустой ответ.")
+    chunks[0] = header + chunks[0]
+    chunks[-1] += footer
+    for i, chunk in enumerate(chunks):
         if i == 0:
             await msg.edit(chunk, disable_web_page_preview=True)
             sent = msg
