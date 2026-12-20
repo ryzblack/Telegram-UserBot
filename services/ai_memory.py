@@ -15,8 +15,13 @@ class Settings:
     model: str = "auto"
     memory: int = 40000
     pause: float = 1.5
-    mode: str = "normal"
+    mode: str = "medium"
     system: str = ""
+
+    def __post_init__(self):
+        # Migrate the former presentation styles to CLI reasoning effort.
+        self.mode = {"normal": "medium", "concise": "low", "detailed": "high",
+                     "creative": "medium"}.get(self.mode, self.mode)
 
 
 def trim(turns, limit):
@@ -46,7 +51,18 @@ class Memory:
         db.execute("CREATE TABLE IF NOT EXISTS preferences (name TEXT PRIMARY KEY, value TEXT)")
         db.execute("""CREATE TABLE IF NOT EXISTS dialogs (
             chat INTEGER PRIMARY KEY, updated REAL, history TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS ai_messages (
+            chat INTEGER, message INTEGER, kind TEXT, PRIMARY KEY(chat, message))""")
         return db
+
+    def mark(self, chat, message, kind):
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO ai_messages VALUES (?, ?, ?)", (chat, message, kind))
+
+    def kind(self, chat, message):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT kind FROM ai_messages WHERE chat=? AND message=?", (chat, message)).fetchone()
+            return row[0] if row else None
 
     def settings(self):
         with closing(self.connect()) as db:

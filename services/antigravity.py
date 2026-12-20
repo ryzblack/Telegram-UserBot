@@ -146,7 +146,7 @@ def collect_image(work, conversation):
     raise AIError("CLI не создал фото. Проверьте поддержку генерации и квоту модели.")
 
 
-async def chat(work, prompt, model, image):
+async def chat(work, prompt, model, image, effort="medium"):
     work = Path(work)
     deny = ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
             f"read_file({HOME})", f"read_file({Path.cwd()})"]
@@ -158,7 +158,7 @@ async def chat(work, prompt, model, image):
         "allowNonWorkspaceAccess": False,
         "toolPermission": "strict",
     }
-    args = ["--no-server", "--disable-slash-commands", "--settings", json.dumps(settings),
+    args = ["--effort", effort, "--no-server", "--disable-slash-commands", "--settings", json.dumps(settings),
             "--input-format", "stream-json", "--output-format", "stream-json"]
     if model != "auto":
         args.extend(["--model", model])
@@ -170,6 +170,8 @@ async def chat(work, prompt, model, image):
         if not line:
             continue
         obj = json.loads(line)
+        if obj.get("event") == "init":
+            model = obj["init"].get("model") or model
         if obj.get("event") == "result":
             result = obj["result"]
     if code or result.get("status") != "SUCCESS":
@@ -181,7 +183,8 @@ async def chat(work, prompt, model, image):
     answer = result.get("response", "").strip()
     if not answer:
         raise AIError("Antigravity вернул пустой ответ.")
-    return answer
+    return {"text": answer, "model": result.get("model") or model,
+            "tokens": result.get("usage", {}).get("total_tokens")}
 
 
 async def dispatch(action, **params):

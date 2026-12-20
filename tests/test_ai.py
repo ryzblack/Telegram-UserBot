@@ -42,6 +42,11 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(trim(["older " * 100, "latest"], 5), ["latest"])
         self.assertEqual(trim(["one very long message"], 1), [])
 
+    def test_legacy_modes(self):
+        for style, effort in (("normal", "medium"), ("concise", "low"), ("detailed", "high")):
+            self.store.set("mode", style)
+            self.assertEqual(self.store.settings().mode, effort)
+
     def test_validation(self):
         for name, value in [("model", "--mode"), ("memory", "0"), ("pause", "nan"),
                             ("pause", "-1"), ("pause", "inf"), ("mode", "invalid")]:
@@ -56,11 +61,13 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.store = Memory(Path(temp.name) / "db")
-        self.request = AsyncMock(return_value="<reply>&")
+        self.request = AsyncMock(return_value={"text": "<reply>&", "model": "auto"})
         self.client = AsyncMock()
+        self.client.send_message.return_value = SimpleNamespace(id=30)
+        self.client.send_photo.return_value = SimpleNamespace(id=31)
         self.client.me = SimpleNamespace(id=1)
         self.msg = SimpleNamespace(
-            chat=SimpleNamespace(id=1), reply_to_message=None, message_thread_id=7,
+            id=10, from_user=self.client.me, chat=SimpleNamespace(id=1), reply_to_message=None, message_thread_id=7,
             edit=AsyncMock(), delete=AsyncMock(),
         )
         patches = patch.multiple(ai, memory=self.store, request=self.request, EXCHANGE=temp.name)
@@ -87,19 +94,23 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(self.msg.edit.call_args_list))
 
     async def test_settings_and_reply(self):
-        for setting in ["model gemini-test", "memory 200", "pause 0", "system <test>", "mode concise"]:
+        for setting in ["model gemini-test", "memory 200", "pause 0", "system <test>", "mode high"]:
             await self.send(".ai " + setting)
         self.request.assert_not_awaited()
         self.request.return_value = {"authenticated": True, "models": "a & b"}
         menu = await self.send(".ai settings")
-        for value in ["Authenticated", "a &amp; b", "&lt;test&gt;", "200 tokens", "gemini-test"]:
+        for value in ["вход выполнен", "Чат и память", "&lt;test&gt;", "high", "gemini-test"]:
             self.assertIn(value, menu)
         self.msg.reply_to_message = SimpleNamespace(text="original text")
-        self.request.return_value = "<reply>&"
-        self.assertEqual(await self.send("!ai"), "&lt;reply&gt;&amp;")
+        self.request.return_value = {"text": "<reply>&", "model": "gemini-test", "tokens": 42}
+        output = await self.send("!ai")
+        for value in ["&lt;reply&gt;&amp;", "<blockquote>", "5424833450521701096", "42 ток."]:
+            self.assertIn(value, output)
+        self.assertIn("Думаю", self.msg.edit.call_args_list[-2].args[0])
         params = self.request.call_args.kwargs
         self.assertEqual(params["model"], "gemini-test")
-        for value in ["original text", "<test>", ai.MODES["concise"]]:
+        self.assertEqual(params["effort"], "high")
+        for value in ["original text", "<test>"]:
             self.assertIn(value, params["prompt"])
         self.msg.reply_to_message = None
         await self.send(".ai follow-up")
@@ -110,12 +121,71 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         await self.send(".ai clear")
         self.assertFalse(self.store.history(1, Settings()))
 
+    async def reply(self, target, text):
+        self.msg.id += 1
+        self.msg.reply_to_message_id = target
+        self.msg.text = text
+        await ai.ai_reply(self.client, self.msg)
+        return self.msg.edit.call_args.args[0]
+
+    async def test_menu_navigation(self):
+        self.request.return_value = {"authenticated": True, "models": "model-1"}
+        await self.send(".ai settings")
+        self.assertIn("40 000", await self.reply(10, "2"))
+        self.assertIn("Введите", await self.reply(11, "1"))
+        self.assertIn("50 000", await self.reply(12, "50000"))
+        self.assertIn("Настройки", await self.reply(13, "назад"))
+        self.assertIn("xhigh", await self.reply(14, "3"))
+        await self.reply(15, "4")
+        self.assertEqual(self.store.settings().mode, "high")
+        self.assertIn("model-1", await self.reply(16, "1"))
+
+    async def test_follow_up_only_on_known_answers(self):
+        await self.send(".ai вопрос")
+        self.msg.reply_to_message = SimpleNamespace(text="Ответ на вопрос")
+        await self.reply(10, "продолжи")
+        self.assertIn("продолжи", self.request.call_args.kwargs["prompt"])
+        self.assertIn("Ответ на вопрос", self.request.call_args.kwargs["prompt"])
+        await self.reply(999, "личное")
+        await self.reply(10, ".weather")
+        self.msg.chat.id = 2
+        await self.reply(10, "не тот чат")
+        self.assertEqual(self.request.await_count, 2)
+
+    async def test_missing_reply_is_loaded_with_photo(self):
+        self.msg.reply_to_message_id = 42
+        self.client.get_messages.return_value = SimpleNamespace(
+            empty=False, caption="описание", photo=True)
+        def download(reply, file_name):
+            Path(file_name).write_bytes(b"photo")
+            return file_name
+        self.client.download_media.side_effect = download
+        await self.send(".ai объясни")
+        prompt = self.request.call_args.kwargs["prompt"]
+        for value in ("описание", "объясни", "input.jpg"):
+            self.assertIn(value, prompt)
+
+    async def test_follow_up_reuses_original_photo(self):
+        original = SimpleNamespace(id=40, caption="описание платы", photo=True)
+        self.store.mark(1, 41, "answer")
+        self.msg.reply_to_message = SimpleNamespace(
+            id=41, text="Это контроллер", reply_to_message_id=40, reply_to_message=original)
+        def download(reply, file_name):
+            Path(file_name).write_bytes(b"photo")
+            return file_name
+        self.client.download_media.side_effect = download
+        await self.reply(41, "а где питание?")
+        self.assertIs(self.client.download_media.call_args.args[0], original)
+        prompt = self.request.call_args.kwargs["prompt"]
+        for value in ("описание платы", "Это контроллер", "а где питание?", "input.jpg"):
+            self.assertIn(value, prompt)
+
     async def test_media_and_image_cleanup(self):
         def download(reply, file_name):
             Path(file_name).write_bytes(b"photo")
             return file_name
 
-        def generate(action, work, prompt, image, model):
+        def generate(action, work, prompt, image, model, effort):
             source = Path(work) / "input.png"
             self.assertIn(str(source), prompt)
             self.assertEqual(source.read_bytes(), b"photo")
@@ -137,7 +207,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(Path(self.request.call_args.kwargs["work"]).exists())
 
     async def test_serialized_turns_and_long_responses(self):
-        self.request.return_value = "🦊" * 2300
+        self.request.return_value = {"text": "🦊" * 2300, "model": "auto"}
         await asyncio.gather(self.send(".ai first"), self.send(".ai second"))
         self.assertIn("first", self.request.call_args.kwargs["prompt"])
         self.assertEqual(self.client.send_message.await_count, 2)
@@ -164,9 +234,10 @@ elif args == ["login", "--status"]:
 elif args == ["models"]:
     print("model-1")
 else:
+    assert args[args.index("--effort")+1] == "medium"
     assert args[-2:] == ["--model", "model-1"]
     prompt = json.loads(input())["message"]["content"]
-    print(json.dumps({"event": "init"}))
+    print(json.dumps({"event": "init", "init": {"model": "model-1"}}))
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": prompt}}))
 ''')
         executable.chmod(0o700)
@@ -203,7 +274,7 @@ else:
     async def test_large_stdin_and_confined_workspace(self):
         prompt = "Текст\n" * 20000
         params = dict(prompt=prompt, model="model-1", image=False)
-        self.assertEqual(await agy.request("chat", work=str(self.work), **params), prompt.strip())
+        self.assertEqual((await agy.request("chat", work=str(self.work), **params))["text"], prompt.strip())
         with self.assertRaises(agy.AIError):
             await agy.request("chat", work="/tmp/ai-bad", **params)
 

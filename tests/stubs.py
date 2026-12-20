@@ -15,6 +15,7 @@ class DummyClient:
 
 class DummyFilters:
     me = DummyFilter()
+    reply = DummyFilter()
 
     @staticmethod
     def command(*args, **kwargs):
