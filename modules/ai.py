@@ -23,13 +23,13 @@ from pyrogram import Client, filters
 from pyrogram.types import Message
 
 from services.ai_memory import Memory
-from services.antigravity import AIError, EXCHANGE, request
+from services.antigravity import AIError, EXCHANGE, LEVELS, model_name, request
 from utils import ONLY_ME, PREFIXES
 
 logger = logging.getLogger(__name__)
 memory = Memory()
 locks = WeakValueDictionary()
-MODES = ("none", "low", "medium", "high", "xhigh", "max")
+MODES = LEVELS
 GEMINI = '<emoji id="5424833450521701096">✨</emoji>'
 IMAGE = re.compile(r"^(?:(?:/imagine|draw|нарисуй|сгенерируй|generate\s+(?:an?\s+)?image)\b|image\s*:)", re.I)
 
@@ -40,7 +40,7 @@ def preference(name, value):
             return "" if value.lower() == "clear" else value
     elif name == "model":
         if re.fullmatch(r"[\w][\w .:/()+-]{0,119}", value):
-            return value
+            return model_name(value)
     elif name == "memory":
         if re.fullmatch(r"[0-9]{1,6}", value) and 1 <= int(value) <= 200000:
             return int(value)
@@ -83,7 +83,7 @@ async def show_menu(msg, page="settings", notice=""):
         "pause": "⏳ Новый диалог после паузы: " + (f"{cfg.pause:g} ч." if cfg.pause else "выкл."),
         "mode": f"🧠 Уровень рассуждения: {cfg.mode}",
         "system": "✍️ Промпт: " + (cfg.system[:80] or "не задан"),
-        "model": f"✨ Модель: {cfg.model}",
+        "model": f"✨ Модель: {model_name(cfg.model)}",
         "clear": "🗑 Очистить диалог",
     }
     models = ""
@@ -92,6 +92,8 @@ async def show_menu(msg, page="settings", notice=""):
             info = await request("status")
             labels["auth"] = "🔑 Google: " + ("вход выполнен" if info["authenticated"] else "войти")
             models = info["models"]
+            if info.get("error"):
+                notice = f"{notice} ⚠️ {info['error']}".strip()
         except (AIError, OSError, ValueError, asyncio.TimeoutError):
             labels["auth"] = "🔑 Google: CLI недоступен"
     lines = [f"<b>{escape(labels[page])}</b>", ""]

@@ -30,22 +30,22 @@ async def stop(process):
     await process.wait()
 
 
-async def spawn(*args, cwd=None):
+async def spawn(*args, cwd=None, stderr=asyncio.subprocess.DEVNULL):
     HOME.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         return await asyncio.create_subprocess_exec(
             "agy", *args, cwd=cwd or HOME, env={"PATH": os.environ["PATH"], "HOME": str(HOME)},
-            stdin=PIPE, stdout=PIPE, stderr=asyncio.subprocess.DEVNULL,
+            stdin=PIPE, stdout=PIPE, stderr=stderr,
         )
     except FileNotFoundError:
         raise AIError("Установите Antigravity CLI (agy) или запустите Docker Compose.") from None
 
 
 async def run(*args, data=b"", cwd=None, timeout=20):
-    process = await spawn(*args, cwd=cwd)
+    process = await spawn(*args, cwd=cwd, stderr=PIPE)
     try:
-        stdout, _ = await asyncio.wait_for(process.communicate(data), timeout)
-        return process.returncode, stdout.decode(errors="replace").strip()
+        stdout, errors = await asyncio.wait_for(process.communicate(data), timeout)
+        return process.returncode, stdout.decode(errors="replace").strip(), errors.decode(errors="replace")
     finally:
         await stop(process)
 
@@ -146,6 +146,90 @@ def collect_image(work, conversation):
     raise AIError("CLI не создал фото. Проверьте поддержку генерации и квоту модели.")
 
 
+LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+SUFFIX = re.compile(r"-(%s)$" % "|".join(LEVELS), re.I)
+LABEL_SUFFIX = re.compile(r"\s*\((?:%s)\)$" % "|".join(LEVELS), re.I)
+
+
+def model_name(value):
+    """Clean up display labels and previously saved full 'agy models' rows."""
+    value = re.sub(r"^(?:google|antigravity)/", "", value.strip(), flags=re.I)
+    key, _, label = value.partition(" ")
+    label = label.strip()
+    if "-" in key and label.lower().startswith(key.split("-")[0].lower() + " "):
+        value = label
+    value = LABEL_SUFFIX.sub("", SUFFIX.sub("", value)).strip()
+    if value.startswith("gemini-"):
+        return value.replace("-", " ").title()
+    return value
+
+
+def parse_models(output):
+    catalog = {}
+    for line in output.splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip(" \t│|*•")
+        match = re.fullmatch(r"([\w.]+(?:-[\w.]+)+)(?:[\s│|]+(.+))?", line)
+        if not match:
+            continue
+        key, label = match.groups()
+        base = SUFFIX.sub("", key)
+        level = SUFFIX.search(key)
+        entry = catalog.setdefault(base, {"name": model_name(label or base), "ids": {}})
+        entry["ids"][level[1].lower() if level else ""] = key
+    return catalog
+
+
+def model_args(catalog, model, effort):
+    name = model_name(model)
+    for base, entry in catalog.items():
+        if name.casefold() not in (model_name(base).casefold(), entry["name"].casefold()):
+            continue
+        variants = entry["ids"]
+        if effort in variants:
+            return ["--model", variants[effort]], entry["name"]
+        if "" not in variants:
+            raise AIError(f"Для {entry['name']} доступны .ai mode " + ", ".join(variants))
+        return ["--effort", effort, "--model", variants[""]], entry["name"]
+    return ["--effort", effort, "--model", name], name
+
+
+def failure(detail):
+    # CLI diagnostics may contain account identifiers, URLs or parts of the prompt.
+    detail = detail.lower()
+    if any(x in detail for x in ("your location", "user location", "unsupported region", "your country")):
+        return "Antigravity недоступен в регионе, который Google определил для этого подключения."
+    if "eligibility" in detail or "not eligible" in detail:
+        return "Google не разрешил этому аккаунту использовать Antigravity."
+    if any(x in detail for x in ("quota", "rate limit", "resource_exhausted", "429")):
+        return "Достигнут лимит запросов Antigravity. Проверьте квоту или смените модель."
+    if any(x in detail for x in ("authenticat", "not signed in", "invalid_grant", "401")):
+        return "Требуется вход. Выполните .ai auth в Избранном."
+    if "effort" in detail:
+        return "Модель не поддерживает выбранный уровень рассуждения. Проверьте .ai mode."
+    if "model" in detail:
+        return "Модель недоступна. Выберите модель в .ai settings или выполните .ai model auto."
+    if any(x in detail for x in ("timeout", "connection", "dial tcp", "network", "dns")):
+        return "Нет соединения с Antigravity. Проверьте сеть сервиса CLI."
+    return "Antigravity не выполнил запрос. Проверьте доступ через agy models."
+
+
+_catalog = {}
+_expires = 0
+
+
+async def models(refresh=False):
+    global _catalog, _expires
+    now = asyncio.get_running_loop().time()
+    if refresh or now >= _expires:
+        _expires = 0
+        code, output, errors = await run("models")
+        if code:
+            raise AIError(failure(errors + output))
+        _catalog = parse_models(output) or parse_models(errors)
+        _expires = now + 300
+    return _catalog
+
+
 async def chat(work, prompt, model, image, effort="medium"):
     work = Path(work)
     deny = ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
@@ -158,32 +242,39 @@ async def chat(work, prompt, model, image, effort="medium"):
         "allowNonWorkspaceAccess": False,
         "toolPermission": "strict",
     }
-    args = ["--effort", effort, "--no-server", "--disable-slash-commands", "--settings", json.dumps(settings),
+    args = ["--no-server", "--disable-slash-commands", "--settings", json.dumps(settings),
             "--input-format", "stream-json", "--output-format", "stream-json"]
-    if model != "auto":
-        args.extend(["--model", model])
+    if model == "auto":
+        args.extend(["--effort", effort])
+    else:
+        selection, model = model_args(await models(), model, effort)
+        args.extend(selection)
     # NDJSON on stdin also works for histories larger than the OS argv limit.
     event = {"event": "user", "message": {"content": prompt}}
-    code, stdout = await run(*args, cwd=work, data=(json.dumps(event) + "\n").encode(), timeout=TIMEOUT)
+    code, stdout, errors = await run(*args, cwd=work, data=(json.dumps(event) + "\n").encode(), timeout=TIMEOUT)
     result = {}
     for line in stdout.split("\n"):
         if not line:
             continue
-        obj = json.loads(line)
-        if obj.get("event") == "init":
-            model = obj["init"].get("model") or model
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            errors += line
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("event") == "init" and model == "auto":
+            model = obj.get("init", {}).get("model") or model
         if obj.get("event") == "result":
             result = obj["result"]
     if code or result.get("status") != "SUCCESS":
-        if "authenticat" in result.get("error", "").lower():
-            raise AIError("Требуется вход. Выполните .ai auth в Избранном.")
-        raise AIError("Ошибка Antigravity. Проверьте модель, вход и квоту в .ai settings")
+        raise AIError(failure(str(result.get("error", "")) + errors))
     if image:
         return await asyncio.to_thread(collect_image, work, result.get("conversation_id", ""))
     answer = result.get("response", "").strip()
     if not answer:
         raise AIError("Antigravity вернул пустой ответ.")
-    return {"text": answer, "model": result.get("model") or model,
+    return {"text": answer, "model": model_name(result.get("model") or model),
             "tokens": result.get("usage", {}).get("total_tokens")}
 
 
@@ -193,13 +284,17 @@ async def dispatch(action, **params):
     if action == "callback":
         return await login.finish(params["value"])
     if action == "status":
-        code, _ = await run("login", "--status")
+        code, _, _ = await run("login", "--status")
         if code == 1:
             return {"authenticated": False, "models": ""}
         if code:
             raise AIError("Не удалось проверить вход.")
-        code, models = await run("models")
-        return {"authenticated": True, "models": models if not code else ""}
+        try:
+            catalog = await models(refresh=True)
+        except AIError as exc:
+            return {"authenticated": True, "models": "", "error": str(exc)}
+        names = dict.fromkeys(entry["name"] for entry in catalog.values())
+        return {"authenticated": True, "models": "\n".join(names)}
     if action == "chat":
         return await chat(**params)
     raise AIError("Неизвестная команда Antigravity.")

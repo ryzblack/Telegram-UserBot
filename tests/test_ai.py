@@ -99,7 +99,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.request.assert_not_awaited()
         self.request.return_value = {"authenticated": True, "models": "a & b"}
         menu = await self.send(".ai settings")
-        for value in ["вход выполнен", "Чат и память", "&lt;test&gt;", "high", "gemini-test"]:
+        for value in ["вход выполнен", "Чат и память", "&lt;test&gt;", "high", "Gemini Test"]:
             self.assertIn(value, menu)
         self.msg.reply_to_message = SimpleNamespace(text="original text")
         self.request.return_value = {"text": "<reply>&", "model": "gemini-test", "tokens": 42}
@@ -108,7 +108,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(value, output)
         self.assertIn("Думаю", self.msg.edit.call_args_list[-2].args[0])
         params = self.request.call_args.kwargs
-        self.assertEqual(params["model"], "gemini-test")
+        self.assertEqual(params["model"], "Gemini Test")
         self.assertEqual(params["effort"], "high")
         for value in ["original text", "<test>"]:
             self.assertIn(value, params["prompt"])
@@ -212,6 +212,42 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("first", self.request.call_args.kwargs["prompt"])
         self.assertEqual(self.client.send_message.await_count, 2)
         self.assertEqual(self.client.send_message.call_args.kwargs["message_thread_id"], 7)
+
+
+class ModelTest(unittest.IsolatedAsyncioTestCase):
+    def test_effort_variants_share_a_model(self):
+        rows = ("gemini-helium-medium    Gemini Helium (Medium)\n"
+                "gemini-helium-high    Gemini Helium (High)\n"
+                "gemini-flash   Gemini Flash")
+        catalog = agy.parse_models(rows)
+        self.assertEqual(len(catalog), 2)
+        for name in ("Gemini Helium", "google/gemini-helium", "gemini-helium-medium",
+                     "Gemini Helium (Medium)", rows.splitlines()[0]):
+            self.assertEqual(agy.model_args(catalog, name, "high"),
+                             (["--model", "gemini-helium-high"], "Gemini Helium"))
+        with self.assertRaisesRegex(agy.AIError, "medium, high"):
+            agy.model_args(catalog, "Gemini Helium", "max")
+        self.assertEqual(agy.model_args(catalog, "Gemini Flash", "low")[0],
+                         ["--effort", "low", "--model", "gemini-flash"])
+
+    async def test_signed_in_but_unavailable(self):
+        detail = "Eligibility check failed: not currently available in your location. PRIVATE"
+        with patch.object(agy, "run", side_effect=[(0, "", ""), (1, "", detail)]):
+            status = await agy.dispatch("status")
+        self.assertTrue(status["authenticated"])
+        self.assertIn("регион", status["error"])
+        self.assertNotIn("PRIVATE", status["error"])
+
+    async def test_chat_error_sources(self):
+        for stdout, stderr, expected in [
+            ('{"event":"result","result":{"error":"quota exhausted"}}', "", "лимит"),
+            ("", "Invalid effort PRIVATE", "уровень"),
+            ("", "unknown model PRIVATE", "Модель"),
+        ]:
+            with patch.object(agy, "run", return_value=(1, stdout, stderr)):
+                with self.assertRaisesRegex(agy.AIError, expected) as caught:
+                    await agy.chat(".", "test", "auto", False)
+                self.assertNotIn("PRIVATE", str(caught.exception))
 
 
 class CompanionTest(unittest.IsolatedAsyncioTestCase):
