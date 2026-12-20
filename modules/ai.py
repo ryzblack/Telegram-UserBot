@@ -24,6 +24,7 @@ from pyrogram.types import Message
 
 from services.ai_markdown import render_answer
 from services.ai_memory import Memory
+from services.ai_stickers import convert as convert_sticker
 from services.antigravity import AIError, EXCHANGE, LEVELS, model_name, request
 from utils import ONLY_ME, PREFIXES
 
@@ -83,7 +84,7 @@ async def show_menu(msg, page="settings", notice=""):
         "memory": f"📝 Память чата: {cfg.memory:,} токенов".replace(",", " "),
         "pause": "⏳ Новый диалог после паузы: " + (f"{cfg.pause:g} ч." if cfg.pause else "выкл."),
         "mode": f"🧠 Уровень рассуждения: {cfg.mode}",
-        "system": "✍️ Промпт: " + (cfg.system[:80] or "не задан"),
+        "system": "✍️ Системный промпт" + ("" if cfg.system else ": не задан"),
         "model": f"✨ Модель: {model_name(cfg.model)}",
         "clear": "🗑 Очистить диалог",
     }
@@ -112,8 +113,21 @@ async def show_menu(msg, page="settings", notice=""):
         lines.append(f"<blockquote><b>{index}  {escape(label)}</b></blockquote>")
     if page != "settings":
         lines.append("<blockquote>◀️ Назад</blockquote>")
-    await msg.edit("\n".join(lines), disable_web_page_preview=True)
+    prompt = cfg.system if page in ("settings", "system") else ""
+    if prompt and page == "settings":
+        lines.append("\n<b>Системный промпт</b>")
+    menu = "\n".join(lines)
+    # A prompt can fit in a Telegram message by itself but exceed the limit with the menu.
+    separate = len((menu + "\n" + prompt).encode("utf-16-le")) > 4096 * 2
+    if prompt and not separate:
+        menu += f"\n<blockquote expandable>{escape(prompt)}</blockquote>"
+    await msg.edit(menu, disable_web_page_preview=True)
     await asyncio.to_thread(memory.mark, msg.chat.id, msg.id, page)
+    if prompt and separate:
+        await msg.reply_text(
+            f"<blockquote expandable>{escape(prompt)}</blockquote>",
+            quote=False, disable_web_page_preview=True,
+        )
 
 
 async def select_menu(client, msg, page, value):
@@ -164,7 +178,15 @@ async def authenticate(client, msg, action, value):
 
 
 def attachment(reply):
-    for kind in ("photo", "document", "video", "animation", "sticker", "audio", "voice", "video_note"):
+    sticker = getattr(reply, "sticker", None)
+    if sticker:
+        mime = getattr(sticker, "mime_type", None)
+        if getattr(sticker, "is_animated", False) or mime == "application/x-tgsticker":
+            return "sticker.tgs"
+        if getattr(sticker, "is_video", False) or mime == "video/webm":
+            return "sticker.webm"
+        return "sticker.webp"
+    for kind in ("photo", "document", "video", "animation", "audio", "voice", "video_note"):
         media = getattr(reply, kind, None)
         if media:
             suffix = mimetypes.guess_extension(getattr(media, "mime_type", None) or "") or ""
@@ -240,7 +262,10 @@ async def answer_chat(client, msg, text):
         await msg.edit("💬 Задайте вопрос или ответьте на сообщение. Настройки: <code>.ai settings</code>")
         return
     image = bool(IMAGE.match(text or quoted))
-    prompt = text or ("Describe the attached media." if filename and not quoted else "")
+    sticker = getattr(media_source, "sticker", None)
+    prompt = text
+    if not text and filename and not quoted:
+        prompt = "Опиши стикер и объясни его смысл." if sticker else "Describe the attached media."
     if quoted:
         prompt = f"{prompt}\n\nQuoted message:\n{quoted}" if prompt else quoted
 
@@ -265,7 +290,20 @@ async def answer_chat(client, msg, text):
             work.chmod(0o770)
         if filename:
             path = work / filename
-            if not await client.download_media(media_source, file_name=str(path)) or not path.is_file():
+            downloaded = await client.download_media(media_source, file_name=str(path))
+            if sticker:
+                if downloaded and path.is_file() and await convert_sticker(path):
+                    lines.append("Telegram sticker. If there are multiple panels, read the animation "
+                                 "from left to right, then top to bottom.")
+                else:
+                    thumbs = getattr(sticker, "thumbs", None)
+                    preview = work / "preview.webp"
+                    if not (thumbs and await client.download_media(thumbs[-1], file_name=str(preview))
+                            and await convert_sticker(preview)):
+                        raise AIError("Не удалось прочитать стикер или его миниатюру.")
+                    lines.append("Only a static thumbnail of the Telegram sticker is available.")
+                path = work / "input.png"
+            elif not downloaded or not path.is_file():
                 raise AIError("Не удалось скачать вложение.")
             path.chmod(0o640)
             lines.append(f"Inspect the attached file at {path} before answering.")
@@ -320,6 +358,8 @@ async def handle(client, msg, kind=None):
             await authenticate(client, msg, action, value)
         elif action == "settings":
             await show_menu(msg)
+        elif action == "system" and not value:
+            await show_menu(msg, "system")
         elif action in ("model", "memory", "pause", "mode", "system"):
             await asyncio.to_thread(memory.set, action, preference(action, value))
             await msg.edit(f"✅ Настройка <code>{action}</code> сохранена. <code>.ai settings</code>")

@@ -9,3 +9,5 @@ pycountry
 tiktoken==0.14.0
 qrcode[pil]==8.2
 markdown-it-py>=3,<5
+av>=14
+rlottie-python==1.3.8

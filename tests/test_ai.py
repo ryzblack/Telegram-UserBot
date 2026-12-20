@@ -128,6 +128,27 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         await ai.ai_reply(self.client, self.msg)
         return self.msg.edit.call_args.args[0]
 
+    async def test_collapsed_system_prompt(self):
+        self.request.return_value = {"authenticated": True, "models": ""}
+        prompt = "Строка\n" * 30 + "<конец> &"
+        await self.send(".ai system " + prompt)
+        for command in (".ai settings", ".ai system"):
+            output = await self.send(command)
+            self.assertIn("<blockquote expandable>" + "Строка\n" * 30
+                          + "&lt;конец&gt; &amp;</blockquote>", output)
+        await self.send(".ai system clear")
+        self.assertNotIn("expandable", await self.send(".ai system"))
+
+    async def test_large_prompt_sent_separately(self):
+        self.msg.reply_text = AsyncMock()
+        prompt = "🌟" * 2020
+        await self.send(".ai system " + prompt)
+        self.assertNotIn("🌟", await self.send(".ai system"))
+        self.msg.reply_text.assert_awaited_once_with(
+            f"<blockquote expandable>{prompt}</blockquote>",
+            quote=False, disable_web_page_preview=True,
+        )
+
     async def test_menu_navigation(self):
         self.request.return_value = {"authenticated": True, "models": "model-1"}
         await self.send(".ai settings")
@@ -190,6 +211,40 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         prompt = self.request.call_args.kwargs["prompt"]
         for value in ("описание платы", "Это контроллер", "а где питание?", "input.jpg"):
             self.assertIn(value, prompt)
+
+    async def test_sticker_and_thumbnail_fallback(self):
+        from PIL import Image
+
+        thumb = SimpleNamespace(file_id="thumb")
+        sticker = SimpleNamespace(is_animated=False, thumbs=[thumb])
+        self.msg.reply_to_message = SimpleNamespace(sticker=sticker)
+
+        def download(source, file_name):
+            if source is not thumb and sticker.is_animated:
+                Path(file_name).write_bytes(b"bad tgs")
+            else:
+                Image.new("RGB", (64, 64), "green").save(file_name, format="WEBP")
+            return file_name
+
+        def inspect(action, prompt, work, **kwargs):
+            path = Path(work) / "input.png"
+            self.assertIn(str(path), prompt)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+            with Image.open(path) as image:
+                self.assertEqual(image.format, "PNG")
+            return {"model": "auto", "text": "Ответ"}
+
+        self.client.download_media.side_effect = download
+        self.request.side_effect = inspect
+        await self.send(".ai")
+        self.assertIn("Опиши стикер", self.request.call_args.kwargs["prompt"])
+        sticker.is_animated = True
+        await self.send(".ai Что означает?")
+        self.assertIn("thumbnail", self.request.call_args.kwargs["prompt"])
+        self.assertFalse(Path(self.request.call_args.kwargs["work"]).exists())
+        sticker.thumbs = []
+        self.assertIn("Не удалось прочитать стикер", await self.send(".ai"))
+        self.assertEqual(self.request.await_count, 2)
 
     async def test_media_and_image_cleanup(self):
         def download(reply, file_name):
