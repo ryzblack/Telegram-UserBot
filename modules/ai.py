@@ -176,9 +176,21 @@ def attachment(reply):
     return None
 
 
-async def send_answer(client, msg, question, result, effort):
+def quote_author(msg, reply):
+    sender = getattr(reply, "sender_chat", None)
+    if sender:
+        return sender.title or "Канал"
+    user = getattr(reply, "from_user", None)
+    if user and user.id != getattr(msg.from_user, "id", None):
+        if getattr(user, "username", None):
+            return f"@{user.username}"
+        return getattr(user, "first_name", None) or "Пользователь"
     user = msg.from_user
-    name = getattr(user, "first_name", None) or getattr(user, "username", None) or "Вы"
+    return getattr(user, "first_name", None) or getattr(user, "username", None) or "Вы"
+
+
+async def send_answer(client, msg, reply, question, result, effort):
+    name = quote_author(msg, reply)
     quote = escape(question[:300] + ("…" if len(question) > 300 else ""))
     header = f"<blockquote><b>{escape(name)}</b>\n{quote}</blockquote>\n"
     model = result["model"] if result["model"] != "auto" else "Gemini · auto"
@@ -274,7 +286,7 @@ async def answer_chat(client, msg, text):
         else:
             answer = result["text"]
     if not image:
-        await send_answer(client, msg, text or quoted or "Что на вложении?", result, settings.mode)
+        await send_answer(client, msg, reply, text or quoted or "Что на вложении?", result, settings.mode)
     await asyncio.to_thread(memory.save, chat, history, prompt, answer, settings.memory)
 
 

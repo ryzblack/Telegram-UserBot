@@ -152,6 +152,17 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         await self.reply(10, "не тот чат")
         self.assertEqual(self.request.await_count, 2)
 
+    async def test_quote_author(self):
+        self.client.me.first_name = "Моё имя"
+        self.assertIn("<b>Моё имя</b>", await self.send(".ai вопрос"))
+        author = SimpleNamespace(id=2, username="alice", first_name="Аня & Ко")
+        self.msg.reply_to_message = SimpleNamespace(text="текст", from_user=author)
+        self.assertIn("<b>@alice</b>", await self.send(".ai объясни"))
+        author.username = None
+        self.assertIn("<b>Аня &amp; Ко</b>", await self.send(".ai"))
+        self.msg.reply_to_message.sender_chat = SimpleNamespace(title="Новости")
+        self.assertIn("<b>Новости</b>", await self.send(".ai"))
+
     async def test_missing_reply_is_loaded_with_photo(self):
         self.msg.reply_to_message_id = 42
         self.client.get_messages.return_value = SimpleNamespace(
