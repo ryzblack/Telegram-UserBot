@@ -4,5 +4,25 @@ services:
     container_name: tg-userbot
     restart: unless-stopped
     working_dir: /app
+    depends_on:
+      antigravity:
+        condition: service_started
+    environment:
+      ANTIGRAVITY_DIR: /exchange
     volumes:
       - .:/app
+      - antigravity_data:/exchange
+
+  antigravity:
+    build:
+      context: .
+      dockerfile: Dockerfile.antigravity
+    init: true
+    restart: unless-stopped
+    volumes:
+      - antigravity_data:/exchange
+      - antigravity_home:/home/agy
+
+volumes:
+  antigravity_data:
+  antigravity_home:

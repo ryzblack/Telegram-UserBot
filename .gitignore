@@ -11,3 +11,5 @@ __pycache__/
 .claude/
 .superpowers/
 userbot.service
+
+ai.sqlite3*

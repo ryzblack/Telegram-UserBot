@@ -1,0 +1,29 @@
+FROM python:3.12-slim AS download
+ARG TARGETARCH
+RUN python - "$TARGETARCH" <<'PY'
+import hashlib
+import shutil
+import sys
+import tarfile
+import urllib.request
+
+archive_path, checksum = {
+    "amd64": ("linux-x64/cli_linux_x64.tar.gz", "30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0"),
+    "arm64": ("linux-arm/cli_linux_arm64.tar.gz", "285b61051acd1d6ff45caf837e7ec8c967fd19ebaae3f9f497f1e1518d90c7eed0cff59a5d210d59f52488655868e405f4fef4cd3d9c9908cd7288edf75cd474"),
+}[sys.argv[1]]
+base = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440"
+urllib.request.urlretrieve(f"{base}/{archive_path}", "agy.tar.gz")
+with open("agy.tar.gz", "rb") as archive:
+    if hashlib.file_digest(archive, "sha512").hexdigest() != checksum:
+        raise ValueError("Invalid Antigravity CLI checksum")
+with tarfile.open("agy.tar.gz") as archive, open("/agy", "wb") as binary:
+    shutil.copyfileobj(archive.extractfile("antigravity"), binary)
+PY
+
+FROM python:3.12-slim
+COPY --from=download --chmod=755 /agy /usr/local/bin/agy
+RUN useradd --uid 10001 --create-home agy && install -d -o agy /exchange && agy --version
+WORKDIR /app
+COPY services/antigravity.py services/antigravity.py
+USER agy:root
+CMD ["python", "-m", "services.antigravity"]

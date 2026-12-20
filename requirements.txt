@@ -6,5 +6,5 @@ tgcrypto
 aiohttp
 geoip2
 pycountry
-g4f==8.4.8
+tiktoken==0.14.0
 qrcode[pil]==8.2

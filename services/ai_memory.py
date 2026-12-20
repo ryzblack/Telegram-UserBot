@@ -1,0 +1,80 @@
+"""SQLite storage for global preferences and separate per-chat conversations."""
+
+import json
+import sqlite3
+import time
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import tiktoken
+
+
+@dataclass
+class Settings:
+    model: str = "auto"
+    memory: int = 40000
+    pause: float = 1.5
+    mode: str = "normal"
+    system: str = ""
+
+
+def trim(turns, limit):
+    """Keep the newest complete exchanges that fit the serialized history budget."""
+    if not turns:
+        return []
+    tokenizer = tiktoken.get_encoding("cl100k_base")
+    kept = []
+    for turn in reversed(turns):
+        limit -= len(tokenizer.encode_ordinary(turn + "\n"))
+        if limit < 0:
+            break
+        kept.append(turn)
+    return kept[::-1]
+
+
+class Memory:
+    def __init__(self, path="ai.sqlite3"):
+        self.path = Path(path)
+
+    def connect(self):
+        try:
+            self.path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+        db = sqlite3.connect(self.path)
+        db.execute("CREATE TABLE IF NOT EXISTS preferences (name TEXT PRIMARY KEY, value TEXT)")
+        db.execute("""CREATE TABLE IF NOT EXISTS dialogs (
+            chat INTEGER PRIMARY KEY, updated REAL, history TEXT)""")
+        return db
+
+    def settings(self):
+        with closing(self.connect()) as db:
+            return Settings(**{k: json.loads(v) for k, v in db.execute("SELECT * FROM preferences")})
+
+    def set(self, name, value):
+        if name not in asdict(Settings()):
+            raise ValueError(name)
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO preferences VALUES (?, ?)", (name, json.dumps(value)))
+
+    def clear(self, chat):
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM dialogs WHERE chat = ?", (chat,))
+
+    def history(self, chat, settings):
+        with closing(self.connect()) as db, db:
+            row = db.execute("SELECT updated, history FROM dialogs WHERE chat = ?", (chat,)).fetchone()
+            if not row:
+                return []
+            if settings.pause and time.time() - row[0] > settings.pause * 3600:
+                db.execute("DELETE FROM dialogs WHERE chat = ?", (chat,))
+                return []
+            return trim(json.loads(row[1]), settings.memory)
+
+    def save(self, chat, history, prompt, answer, limit):
+        now = time.time()
+        turn = json.dumps({"user": prompt, "assistant": answer, "time": int(now)}, ensure_ascii=False)
+        history = trim([*history, turn], limit)
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT OR REPLACE INTO dialogs VALUES (?, ?, ?)", (chat, now, json.dumps(history, ensure_ascii=False)))

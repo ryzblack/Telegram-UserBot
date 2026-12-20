@@ -20,3 +20,5 @@ README.md
 MODULES_GUIDE.md
 LICENSE
 test_*.py
+
+ai.sqlite3*
