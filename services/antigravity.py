@@ -230,11 +230,49 @@ async def models(refresh=False):
     return _catalog
 
 
+def parse_turn(stdout, errors, model):
+    result = {}
+    deltas = []
+    step_index = None
+    complete = False
+    for line in stdout.split("\n"):
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            errors += line
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("event") == "init" and model == "auto":
+            model = obj.get("init", {}).get("model") or model
+        if obj.get("event") == "step_update":
+            step = obj["step_update"]
+            if step.get("step_type") == "tool":
+                # A pre-tool announcement is not an answer to the user.
+                deltas.clear()
+                complete = False
+            elif step.get("step_type") == "agent_response":
+                if step.get("step_index") != step_index:
+                    deltas.clear()
+                    step_index = step.get("step_index")
+                deltas.append(step.get("text_delta") or "")
+                complete = step.get("state") == "DONE"
+        if obj.get("event") == "result":
+            result = obj["result"]
+    answer = (result.get("response") or "").strip()
+    if not answer and complete:
+        answer = "".join(deltas).strip()
+    return result, answer, model, errors
+
+
 async def chat(work, prompt, model, image, effort="medium"):
     work = Path(work)
     deny = ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
             f"read_file({HOME})", f"read_file({Path.cwd()})"]
-    inputs = [f"read_file({path})" for path in work.glob("input.*")]
+    files = list(work.glob("input.*"))
+    inputs = [f"read_file({path})" for path in files]
     if not inputs:
         deny.append("read_file(*)")
     settings = {
@@ -249,33 +287,39 @@ async def chat(work, prompt, model, image, effort="medium"):
     else:
         selection, model = model_args(await models(), model, effort)
         args.extend(selection)
-    # NDJSON on stdin also works for histories larger than the OS argv limit.
-    event = {"event": "user", "message": {"content": prompt}}
-    code, stdout, errors = await run(*args, cwd=work, data=(json.dumps(event) + "\n").encode(), timeout=TIMEOUT)
-    result = {}
-    for line in stdout.split("\n"):
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            errors += line
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if obj.get("event") == "init" and model == "auto":
-            model = obj.get("init", {}).get("model") or model
-        if obj.get("event") == "result":
-            result = obj["result"]
-    if code or result.get("status") != "SUCCESS":
-        raise AIError(failure(str(result.get("error", "")) + errors))
-    if image:
-        return await asyncio.to_thread(collect_image, work, result.get("conversation_id", ""))
-    answer = result.get("response", "").strip()
-    if not answer:
-        raise AIError("Antigravity вернул пустой ответ.")
-    return {"text": answer, "model": model_name(result.get("model") or model),
-            "tokens": result.get("usage", {}).get("total_tokens")}
+    # Keep both attempts within the companion socket timeout.
+    deadline = asyncio.get_running_loop().time() + TIMEOUT
+    photo = next((p for p in files
+                  if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}), None)
+    if photo and not image:
+        prompt += (f"\nUse the available image viewer to inspect {photo.name} in the current workspace. "
+                   "Then give the user a final text answer in their language.")
+    for attempt in range(2):
+        event = {"event": "user", "message": {"content": prompt}}
+        remaining = deadline - asyncio.get_running_loop().time()
+        code, stdout, errors = await run(
+            *args, cwd=work, data=(json.dumps(event) + "\n").encode(), timeout=remaining,
+        )
+        result, answer, selected, errors = parse_turn(stdout, errors, model)
+        detail = str(result.get("error", "")) + errors
+        if not answer and inputs and re.search(
+            r"permission denied|access denied|(?:denied|blocked).*?(?:view_file|read_file)|"
+            r"(?:view_file|read_file).*?(?:denied|blocked|not allowed)", detail, re.I,
+        ):
+            raise AIError("Antigravity не получил доступ к вложению. Проверьте права чтения файла.")
+        if code or result.get("status") != "SUCCESS" or result.get("error"):
+            raise AIError(failure(detail))
+        if image:
+            return await asyncio.to_thread(collect_image, work, result.get("conversation_id", ""))
+        if answer:
+            return {"text": answer, "model": model_name(result.get("model") or selected),
+                    "tokens": (result.get("usage") or {}).get("total_tokens")}
+        if not photo:
+            raise AIError("Antigravity вернул пустой ответ.")
+        if attempt == 0:
+            prompt += ("\nThe previous attempt returned no text. If you cannot inspect the image, "
+                       "explain the problem explicitly. Do not stop after the tool call.")
+    raise AIError("Модель дважды не ответила на запрос с картинкой. Попробуйте другую модель в .ai settings.")
 
 
 async def dispatch(action, **params):

@@ -184,6 +184,63 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.msg.reply_to_message.sender_chat = SimpleNamespace(title="Новости")
         self.assertIn("<b>Новости</b>", await self.send(".ai"))
 
+    async def photo_response(self, *outputs):
+        self.msg.reply_to_message = SimpleNamespace(photo=True, from_user=SimpleNamespace(
+            id=2, username="alice"), caption="Что это?")
+        def download(reply, file_name):
+            from PIL import Image
+            Image.new("RGB", (32, 32), "red").save(file_name)
+            return file_name
+
+        self.client.download_media.side_effect = download
+        self.request.side_effect = agy.dispatch
+        with patch.object(agy, "run", side_effect=outputs) as run:
+            output = await self.send(".ai Какого цвета?")
+        return output, run
+
+    async def test_photo_stream_answer(self):
+        stream = '\n'.join([
+            '{"event":"step_update","step_update":{"step_type":"tool","text_delta":"PRIVATE"}}',
+            '{"event":"step_update","step_update":{"step_type":"agent_response","step_index":3,"state":"ACTIVE","text_delta":"Красный"}}',
+            '{"event":"step_update","step_update":{"step_type":"agent_response","step_index":3,"state":"DONE","text_delta":" квадрат."}}',
+            '{"event":"result","result":{"status":"SUCCESS","response":""}}',
+        ])
+        output, run = await self.photo_response((0, stream, ""))
+        self.assertIn("Красный квадрат.", output)
+        self.assertIn("@alice", output)
+        self.assertNotIn("PRIVATE", output)
+        run.assert_awaited_once()
+
+    async def test_empty_photo_retry(self):
+        empty = '{"event":"result","result":{"status":"SUCCESS","response":""}}'
+        ok = '{"event":"result","result":{"status":"SUCCESS","response":"Красный"}}'
+        output, run = await self.photo_response((0, empty, ""), (0, ok, ""))
+        self.assertIn("Красный", output)
+        self.assertEqual(run.await_count, 2)
+        first, second = run.await_args_list
+        self.assertEqual(first.kwargs["cwd"], second.kwargs["cwd"])
+        self.assertIn(b"input.jpg", second.kwargs["data"])
+        self.assertFalse(second.kwargs["cwd"].exists())
+        self.assertEqual(len(self.store.history(1, Settings())), 1)
+
+    async def test_photo_retry_stops_after_two_empty_results(self):
+        stream = '\n'.join([
+            '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","text_delta":"Смотрю"}}',
+            '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE"}}',
+            '{"event":"result","result":{"status":"SUCCESS","response":""}}',
+        ])
+        output, run = await self.photo_response(*[(0, stream, "")] * 2)
+        self.assertIn("дважды", output)
+        self.assertEqual(run.await_count, 2)
+        self.assertFalse(self.store.history(1, Settings()))
+
+    async def test_photo_denied(self):
+        empty = '{"event":"result","result":{"status":"SUCCESS","response":""}}'
+        output, run = await self.photo_response((0, empty, "Permission denied: view_file PRIVATE"))
+        self.assertIn("доступ", output)
+        self.assertNotIn("PRIVATE", output)
+        run.assert_awaited_once()
+
     async def test_missing_reply_is_loaded_with_photo(self):
         self.msg.reply_to_message_id = 42
         self.client.get_messages.return_value = SimpleNamespace(
