@@ -79,7 +79,8 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         params = self.api.call_args.kwargs
         self.assertTrue(params["guest"])
         self.assertEqual(params["effort"], "low")
-        for value in ("@boss", "@alice", "Linux", "Ответ Gemini", "Только по делу"):
+        self.assertEqual(params["system"], "Только по делу")
+        for value in ("@boss", "@alice", "Linux", "Ответ Gemini"):
             self.assertIn(value, params["prompt"])
         self.assertNotIn("личный запрос", params["prompt"])
         self.assertEqual(self.sent[0].reply_to_message_id, 77)
@@ -300,13 +301,51 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         start, end = day_bounds("Europe/Moscow", 86400)
         self.assertEqual((start, end), (75600, 162000))
 
+    async def test_shared_system_profile(self):
+        profiles = []
+
+        async def inspect(*args, **kwargs):
+            name = args[args.index("--agent") + 1]
+            path = self.memory.path.parent / ".gemini/config/agents" / (name + ".md")
+            profiles.append(path.read_text())
+            return 0, '{"event":"result","result":{"status":"SUCCESS","response":"ok"}}', ""
+
+        with patch.object(antigravity, "HOME", self.memory.path.parent), patch.object(
+                antigravity, "run", side_effect=inspect):
+            for guest in (False, True):
+                await antigravity.chat(self.memory.path.parent, "hi", "auto", False,
+                                       guest=guest, system="Только по делу")
+        for profile in profiles:
+            self.assertIn("Только по делу", profile)
+            self.assertIn("оскорбления", profile)
+        self.assertIn("tools: []", profiles[1])
+        self.assertFalse(list(self.memory.path.parent.rglob("*.md")))
+
+    async def test_guest_link_and_updated_system(self):
+        await self.start()
+        await self.command("system Новый стиль")
+        msg = message(71, self.friend, "Сделай выжимку", 10)
+        msg.web_page_preview = NS(webpage=NS(url="https://example.org/article"))
+        msg.media = "web_page_preview"
+        msg.entities = [NS(url="https://example.org/article")]
+        with patch("services.ai_links.fetch", new=AsyncMock(return_value="Статья")) as fetch:
+            await ai.guest_handler(self.client, msg)
+            await ai_access.jobs[2].task
+            fetch.assert_awaited_once()
+        params = self.api.call_args.kwargs
+        self.assertIn("Статья", params["prompt"])
+        self.assertIn("https://example.org/article", params["prompt"])
+        self.assertEqual(params["system"], "Новый стиль")
+        self.assertNotIn("Новый стиль", params["prompt"])
+        self.assertNotIn("Статья", str(self.memory.history(-100, self.memory.settings())))
+
     async def test_cli_profile(self):
         output = json.dumps({"event":"result","result":{"status":"SUCCESS","response":"ok"}})
         with patch.object(antigravity, "HOME", self.memory.path.parent), patch.object(
             antigravity, "run", return_value=(0, output, "")) as run:
             await antigravity.chat(self.memory.path.parent, "hi", "auto", False, guest=True)
             args = run.call_args.args
-            self.assertEqual(args[args.index("--agent")+1], "userbot-chat")
+            self.assertTrue(args[args.index("--agent") + 1].startswith("userbot-"))
             self.assertIn("command(*)", args[args.index("--settings")+1])
             with self.assertRaises(antigravity.AIError):
                 await antigravity.chat(self.memory.path.parent, "hi", "auto", True, guest=True)

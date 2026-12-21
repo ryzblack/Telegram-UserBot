@@ -37,6 +37,7 @@ class MemoryTest(unittest.TestCase):
             self.assertTrue(store.history(2, Settings(pause=0)))
         self.assertFalse(store.history(1, Settings(pause=0)))
         store.clear(2)
+        self.assertEqual(store.settings().system, "Привет")
         self.assertFalse(store.history(2, Settings(pause=0)))
 
     def test_token_budget_preserves_complete_newest_turns(self):
@@ -111,8 +112,9 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         params = self.request.call_args.kwargs
         self.assertEqual(params["model"], "Gemini Test")
         self.assertEqual(params["effort"], "high")
-        for value in ["original text", "<test>"]:
-            self.assertIn(value, params["prompt"])
+        self.assertIn("original text", params["prompt"])
+        self.assertEqual(params["system"], "<test>")
+        self.assertNotIn("<test>", params["prompt"])
         self.msg.reply_to_message = None
         await self.send(".ai follow-up")
         self.assertIn("original text", self.request.call_args.kwargs["prompt"])
@@ -331,7 +333,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
             Path(file_name).write_bytes(b"photo")
             return file_name
 
-        def generate(action, work, prompt, image, model, effort):
+        def generate(action, work, prompt, image, model, effort, **kwargs):
             source = Path(work) / "input.png"
             self.assertIn(str(source), prompt)
             self.assertEqual(source.read_bytes(), b"photo")
