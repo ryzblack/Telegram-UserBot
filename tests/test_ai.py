@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import tempfile
 import unittest
@@ -233,6 +234,28 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("дважды", output)
         self.assertEqual(run.await_count, 2)
         self.assertFalse(self.store.history(1, Settings()))
+
+    async def test_attachment_policy_and_unrelated_permission_error(self):
+        empty = '{"event":"result","result":{"status":"SUCCESS","response":""}}'
+        ok = '{"event":"result","result":{"status":"SUCCESS","response":"Красный"}}'
+        output, run = await self.photo_response((0, empty, "Permission denied: cache"), (0, ok, ""))
+        self.assertIn("Красный", output)
+        args = run.await_args_list[0].args
+        work = run.await_args_list[0].kwargs["cwd"]
+        settings = json.loads(args[args.index("--settings") + 1])
+        self.assertEqual(settings["toolPermission"], "request-review")
+        self.assertEqual(settings["agentMode"], "")
+        self.assertEqual(settings["permissions"]["allow"], [f"read_file({work})"])
+        for rule in ("command(*)", "write_file(*)", "mcp(*)"):
+            self.assertIn(rule, settings["permissions"]["deny"])
+
+    async def test_unreadable_attachment_stops_before_cli(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(agy, "run") as run:
+            (Path(work) / "input.jpg").touch()
+            with patch.object(Path, "open", side_effect=PermissionError):
+                with self.assertRaisesRegex(agy.AIError, "том"):
+                    await agy.chat(work, "test", "auto", False)
+            run.assert_not_called()
 
     async def test_photo_denied(self):
         empty = '{"event":"result","result":{"status":"SUCCESS","response":""}}'

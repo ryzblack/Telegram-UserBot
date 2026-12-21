@@ -267,18 +267,43 @@ def parse_turn(stdout, errors, model):
     return result, answer, model, errors
 
 
+def check_inputs(work):
+    # Check from the CLI container, not just from the Telegram process.
+    try:
+        files = [path for path in work.iterdir() if path.name.startswith("input.")]
+        for path in files:
+            if path.is_symlink() or not path.is_file():
+                raise AIError("Недопустимый файл вложения.")
+            with path.open("rb") as stream:
+                if not stream.read(1):
+                    raise AIError("Получен пустой файл вложения.")
+    except OSError:
+        raise AIError("Сервис Antigravity не может прочитать файл. Проверьте общий том antigravity_data.") from None
+    return files
+
+
+def read_denied(detail, files):
+    targets = ("view_file", "read_file", "view_image", *(path.name.lower() for path in files))
+    for line in detail.lower().splitlines():
+        if any(target in line for target in targets) and re.search(r"denied|blocked|not allowed", line):
+            return True
+    return False
+
+
 async def chat(work, prompt, model, image, effort="medium"):
-    work = Path(work)
+    work = Path(work).resolve()
+    files = await asyncio.to_thread(check_inputs, work)
     deny = ["command(*)", "write_file(*)", "mcp(*)", "read_url(*)", "execute_url(*)",
             f"read_file({HOME})", f"read_file({Path.cwd()})"]
-    files = list(work.glob("input.*"))
-    inputs = [f"read_file({path})" for path in files]
-    if not inputs:
+    if not files:
         deny.append("read_file(*)")
+    # The per-request workspace is disposable. Allow the viewer to inspect it
+    # without granting access to sibling requests or enabling auto mode.
     settings = {
-        "permissions": {"deny": deny, "allow": inputs},
+        "permissions": {"deny": deny, "allow": [f"read_file({work})"] if files else []},
         "allowNonWorkspaceAccess": False,
-        "toolPermission": "strict",
+        "agentMode": "",
+        "toolPermission": "request-review" if files else "strict",
     }
     args = ["--no-server", "--disable-slash-commands", "--settings", json.dumps(settings),
             "--input-format", "stream-json", "--output-format", "stream-json"]
@@ -301,12 +326,9 @@ async def chat(work, prompt, model, image, effort="medium"):
             *args, cwd=work, data=(json.dumps(event) + "\n").encode(), timeout=remaining,
         )
         result, answer, selected, errors = parse_turn(stdout, errors, model)
-        detail = str(result.get("error", "")) + errors
-        if not answer and inputs and re.search(
-            r"permission denied|access denied|(?:denied|blocked).*?(?:view_file|read_file)|"
-            r"(?:view_file|read_file).*?(?:denied|blocked|not allowed)", detail, re.I,
-        ):
-            raise AIError("Antigravity не получил доступ к вложению. Проверьте права чтения файла.")
+        detail = str(result.get("error", "")) + "\n" + errors
+        if not answer and files and read_denied(detail, files):
+            raise AIError("Файл читается, но CLI запретил доступ к вложению. Проверьте настройки Antigravity.")
         if code or result.get("status") != "SUCCESS" or result.get("error"):
             raise AIError(failure(detail))
         if image:
