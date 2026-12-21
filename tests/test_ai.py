@@ -81,6 +81,29 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         await ai.ai_handler(self.client, self.msg)
         return self.msg.edit.call_args.args[0]
 
+    async def test_cleanup_service_messages_without_triggering_replies(self):
+        await self.send(".ai clear")
+        self.assertEqual(self.store.kind(1, 10), "service")
+        await self.reply(10, "просто комментарий")
+        self.assertIsNone(self.store.kind(1, 11))
+        self.request.assert_not_awaited()
+        self.msg.id = 12
+        self.client.get_messages.return_value = [
+            SimpleNamespace(id=10, chat=self.msg.chat, from_user=self.client.me, message_thread_id=7)
+        ]
+        self.client.delete_messages.return_value = 1
+        await self.send(".ai clean")
+        self.client.delete_messages.assert_awaited_once_with(1, [10], revoke=True)
+        self.assertIsNone(self.store.kind(1, 10))
+
+    async def test_clean_confirmation_expires(self):
+        with patch.object(ai.ai_access.asyncio, "sleep", new=AsyncMock()) as delay:
+            await self.send(".ai clean")
+            await asyncio.gather(*ai.ai_access.timers)
+        delay.assert_awaited_once_with(10)
+        self.msg.delete.assert_awaited_once()
+        self.assertIsNone(self.store.kind(1, self.msg.id))
+
     async def test_clean_hour_scope(self):
         self.msg.date = ai.datetime.fromtimestamp(10000, ai.timezone.utc)
         self.store.save(1, [], "question", "answer", 1000)
@@ -98,11 +121,11 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
             answer(1, 3600), answer(2, 3601), answer(3, topic=8), answer(4, author=2),
             answer(5, chat=2), SimpleNamespace(id=6, empty=True), answer(7),
         ]
-        self.client.delete_messages.return_value = 1
-        self.assertIn("1", await self.send(".ai clean 1h"))
-        self.client.delete_messages.assert_awaited_once_with(1, [1], revoke=True)
-        self.assertEqual(self.store.answer_ids(1), [5, 4, 3, 2])
-        self.assertEqual(self.store.kind(1, 7), "settings")
+        self.client.delete_messages.return_value = 2
+        self.assertIn("2", await self.send(".ai clean 1h"))
+        self.client.delete_messages.assert_awaited_once_with(1, [1, 7], revoke=True)
+        self.assertEqual(self.store.message_ids(1), [10, 5, 4, 3, 2])
+        self.assertIsNone(self.store.kind(1, 7))
         self.assertEqual(self.store.kind(2, 1), "answer")
         self.assertTrue(self.store.history(1, Settings()))
         self.request.assert_not_awaited()
@@ -122,7 +145,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
             result = await self.send(".ai clean")
         self.assertIn("100", result)
         self.assertNotIn("private", result)
-        self.assertEqual(self.store.answer_ids(1), [1])
+        self.assertEqual(self.store.message_ids(1), [200, 1])
 
     async def test_clean_rechecks_partial_delete(self):
         for mid in (1, 2):
@@ -132,7 +155,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.client.get_messages.side_effect = [answers, [SimpleNamespace(id=1, empty=True), answers[1]]]
         self.client.delete_messages.return_value = 1
         self.assertIn("Не удалось подтвердить", await self.send(".ai clean"))
-        self.assertEqual(self.store.answer_ids(1), [2])
+        self.assertEqual(self.store.message_ids(1), [10, 2])
 
     async def test_clean_rejects_bad_duration_and_forward(self):
         self.store.mark(1, 1, "answer")
@@ -245,10 +268,11 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("expandable", await self.send(".ai system"))
 
     async def test_large_prompt_sent_separately(self):
-        self.msg.reply_text = AsyncMock()
+        self.msg.reply_text = AsyncMock(return_value=SimpleNamespace(id=42))
         prompt = "🌟" * 2020
         await self.send(".ai system " + prompt)
         self.assertNotIn("🌟", await self.send(".ai system"))
+        self.assertEqual(self.store.kind(1, 42), "service")
         self.msg.reply_text.assert_awaited_once_with(
             f"<blockquote expandable>{prompt}</blockquote>",
             quote=False, disable_web_page_preview=True,

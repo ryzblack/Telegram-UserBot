@@ -56,6 +56,11 @@ async def target_user(client, msg, target):
     return user.id, nickname(user)
 
 
+async def edit_service(memory, msg, text, **kwargs):
+    await msg.edit(text, **kwargs)
+    await asyncio.to_thread(memory.mark, msg.chat.id, msg.id, "service")
+
+
 async def admin(client, msg, action, value, store, preference):
     chat = msg.chat.id
     if action in ("users", "logs") or (action == "guests" and value == "stats"):
@@ -64,9 +69,10 @@ async def admin(client, msg, action, value, store, preference):
         report = await store.call(store.report, chat, "stats" if action == "guests" else action)
         for i in range(0, len(report), 2000):
             if i:
-                await client.send_message(chat, escape(report[i:i+2000]), message_thread_id=msg.message_thread_id)
+                sent = await client.send_message(chat, escape(report[i:i+2000]), message_thread_id=msg.message_thread_id)
+                await asyncio.to_thread(store.memory.mark, chat, sent.id, "service")
             else:
-                await msg.edit(escape(report[:2000]))
+                await edit_service(store.memory, msg, escape(report[:2000]))
         return
     if action == "guests":
         cmd, _, arg = value.partition(" ")
@@ -91,7 +97,7 @@ async def admin(client, msg, action, value, store, preference):
             await store.call(store.configure, chat, key, setting)
             if cmd in ("off", "disable"):
                 cancel_jobs(chat if cmd == "disable" else None)
-        await msg.edit("✅ " + escape(await store.call(store.report, chat, "guests")))
+        await edit_service(store.memory, msg, "✅ " + escape(await store.call(store.report, chat, "guests")))
         return
 
     parts = value.split()
@@ -114,17 +120,22 @@ async def admin(client, msg, action, value, store, preference):
         result = await store.call(store.manage, action, uid, name, param)
         if action in ("deny", "mute"):
             cancel_jobs(uid=uid)
-    await msg.edit(escape(result))
+    await edit_service(store.memory, msg, escape(result))
 
 
-async def notice(client, msg, text):
+async def notice(client, msg, text, memory):
     sent = await client.send_message(msg.chat.id, escape(text), reply_to_message_id=msg.id,
                                      message_thread_id=msg.message_thread_id, disable_notification=True)
+    await asyncio.to_thread(memory.mark, msg.chat.id, sent.id, "service")
+    expire_notice(memory, sent)
 
+
+def expire_notice(memory, sent):
     async def remove():
         await asyncio.sleep(10)
         with suppress(Exception):
             await sent.delete()
+            await asyncio.to_thread(memory.unmark_messages, sent.chat.id, [sent.id])
 
     timer = asyncio.create_task(remove())
     timers.add(timer)
@@ -146,10 +157,11 @@ async def submit(client, msg, store, gate, generate, reason, me):
             return
     if decision == "spam":
         title = getattr(msg.chat, "title", None) or "ЛС"
-        await client.send_message("me", escape(
+        sent = await client.send_message("me", escape(
             f"🛡 Защита Gemini\n{nickname(msg.from_user)} · {title}\nСпам запросами. Блокировка на 15 минут."))
+        await asyncio.to_thread(store.memory.mark, client.me.id, sent.id, "service")
     elif decision in ("reject", "me"):
-        await notice(client, msg, detail if me else f"👤 {nickname(msg.from_user)} · {detail}")
+        await notice(client, msg, detail if me else f"👤 {nickname(msg.from_user)} · {detail}", store.memory)
 
 
 def finished(uid, task):
@@ -160,7 +172,7 @@ def finished(uid, task):
 
 
 async def worker(client, msg, store, gate, generate):
-    uid = msg.from_user.id
+    uid, chat = msg.from_user.id, msg.chat.id
     progress = None
     status, tokens = "cancelled", 0
 
@@ -177,12 +189,14 @@ async def worker(client, msg, store, gate, generate):
                 msg.chat.id, '<emoji id="5424833450521701096">✨</emoji> <i>Думаю…</i>',
                 reply_to_message_id=msg.id, message_thread_id=msg.message_thread_id,
             )
+            await asyncio.to_thread(store.memory.mark, chat, progress.id, "service")
             tokens = await generate(progress, verify)
             status = "ok"
     except asyncio.CancelledError:
         if progress:
             with suppress(Exception):
                 await progress.delete()
+                await asyncio.to_thread(store.memory.unmark_messages, chat, [progress.id])
         raise
     except Exception as exc:
         status = "error"
@@ -190,6 +204,7 @@ async def worker(client, msg, store, gate, generate):
         if progress:
             with suppress(Exception):
                 await progress.delete()
-        await notice(client, msg, "❌ Не удалось обработать запрос. Попробуйте позже.")
+                await asyncio.to_thread(store.memory.unmark_messages, chat, [progress.id])
+        await notice(client, msg, "❌ Не удалось обработать запрос. Попробуйте позже.", store.memory)
     finally:
         await store.call(store.log, msg, status, tokens)

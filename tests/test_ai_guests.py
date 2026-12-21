@@ -50,7 +50,10 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         self.sent.append(result)
         return result
 
-    async def command(self, cmd, mid=10, chat=-100):
+    async def command(self, cmd, mid=None, chat=-100):
+        if mid is None:
+            self.next_id = getattr(self, "next_id", 1000) + 1
+            mid = self.next_id
         msg = message(mid, self.owner, ".ai " + cmd, chat=chat)
         await ai.ai_handler(self.client, msg)
         return msg.edit.call_args.args[0]
@@ -59,7 +62,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         await self.command("guests on")
         await self.command("allow @alice")
         await self.command("cooldown 2 0")
-        await self.command("Объясни Linux")
+        await self.command("Объясни Linux", mid=10)
         self.api.reset_mock()
 
     async def guest(self, text="Почему?", target=10, user=None, chat=-100, wait=True):
@@ -103,7 +106,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         await self.guest("меню", target=777)
         self.assertFalse(self.sent)
         self.api.assert_not_awaited()
-        await self.command("другой чат", chat=2)
+        await self.command("другой чат", mid=10, chat=2)
         await self.guest(chat=2)
         self.assertIn("другой чат", self.api.call_args.kwargs["prompt"])
         self.assertNotIn("Linux", self.api.call_args.kwargs["prompt"])
@@ -206,7 +209,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         msg.reply_to_message.from_user = self.friend
         await ai.ai_handler(self.client, msg)
         self.assertIn("@alice", await self.command("users"))
-        await self.command("начало")
+        await self.command("начало", mid=10)
         await self.command("guests model Gemini Helium")
         await self.command("guests mode high")
         photo = message(45, self.friend, None, 10)
@@ -234,7 +237,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_off_by_default_and_global_limit_after_restart(self):
         await self.command("allow 2")
-        await self.command("личное")
+        await self.command("личное", mid=9)
         await self.guest()
         self.assertFalse(self.sent)
         await self.start()

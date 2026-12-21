@@ -91,18 +91,18 @@ class Memory:
             row = db.execute("SELECT kind FROM ai_messages WHERE chat=? AND message=?", (chat, message)).fetchone()
             return row[0] if row else None
 
-    def answer_ids(self, chat):
+    def message_ids(self, chat):
         with closing(self.connect()) as db:
             return [row[0] for row in db.execute(
-                "SELECT message FROM ai_messages WHERE chat=? AND kind='answer' ORDER BY message DESC",
+                "SELECT message FROM ai_messages WHERE chat=? ORDER BY message DESC",
                 (chat,),
             )]
 
-    def unmark_answers(self, chat, ids):
+    def unmark_messages(self, chat, ids):
         rows = [(chat, mid) for mid in ids]
         with closing(self.connect()) as db, db:
             db.executemany("DELETE FROM shared_answers WHERE chat=? AND message=?", rows)
-            db.executemany("DELETE FROM ai_messages WHERE chat=? AND message=? AND kind='answer'", rows)
+            db.executemany("DELETE FROM ai_messages WHERE chat=? AND message=?", rows)
 
     def settings(self, db=None):
         if db is None:

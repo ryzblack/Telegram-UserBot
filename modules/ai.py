@@ -9,7 +9,7 @@ __HELP__ = (
     "Ответьте на сообщение Gemini без команды, чтобы продолжить диалог.\n"
     "<code>.ai guests</code> — Гостевой режим и лимиты\n"
     "<code>.ai auth</code> — Войти через Избранное\n"
-    "<code>.ai clean [1h]</code> — Удалить ответы ИИ в этом чате или теме\n"
+    "<code>.ai clean [1h]</code> — Удалить ответы и служебные сообщения ИИ\n"
     "<code>.ai clear</code> — Очистить диалог"
 )
 
@@ -154,10 +154,11 @@ async def show_menu(msg, page="settings", notice=""):
     await msg.edit(menu, disable_web_page_preview=True)
     await asyncio.to_thread(memory.mark, msg.chat.id, msg.id, page)
     if prompt and separate:
-        await msg.reply_text(
+        sent = await msg.reply_text(
             f"<blockquote expandable>{escape(prompt)}</blockquote>",
             quote=False, disable_web_page_preview=True,
         )
+        await asyncio.to_thread(memory.mark, msg.chat.id, sent.id, "service")
 
 
 async def select_menu(client, msg, page, value):
@@ -215,7 +216,7 @@ def reset_delay(value, now):
 
 
 async def show_limits(msg):
-    await msg.edit("📊 Проверяю лимиты Antigravity…")
+    await ai_access.edit_service(memory, msg, "📊 Проверяю лимиты Antigravity…")
     groups = await request("usage")
     now = datetime.now(timezone.utc)
     lines = ["📊 <b>Остаток квоты Antigravity</b>"]
@@ -227,18 +228,19 @@ async def show_limits(msg):
             lines.append(f"{label} · <b>{percent}</b>")
             if fraction is not None or reset:
                 lines.append(f"   ↳ {reset_delay(reset, now)}")
-    await msg.edit("\n".join(lines))
+    await ai_access.edit_service(memory, msg, "\n".join(lines))
 
 
 async def authenticate(client, msg, action, value):
     if msg.chat.id != client.me.id:
-        await msg.edit("🔒 Используйте .ai auth и .ai callback только в Избранном.")
+        await ai_access.edit_service(memory, msg, "🔒 Используйте .ai auth и .ai callback только в Избранном.")
     elif action == "callback":
-        await msg.edit("🔑 Проверяю код…")
-        await msg.edit(escape(await request("callback", value=value)))
+        await ai_access.edit_service(memory, msg, "🔑 Проверяю код…")
+        await ai_access.edit_service(memory, msg, escape(await request("callback", value=value)))
     else:
         url = await request("auth")
-        await msg.edit(
+        await ai_access.edit_service(
+            memory, msg,
             "🔑 <b>Antigravity Google Authentication</b>\n\n"
             "1. Open this link and authorize in your Google account:\n"
             f'<a href="{escape(url)}">Sign in with Google</a>\n\n'
@@ -334,7 +336,7 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
         urls = ai_links.links(msg, text)
         if len(urls) != 1:
             raise AIError("Укажи одну ссылку в самом сообщении, например .ai screenshot https://example.org/")
-        await msg.edit("📸 <i>Делаю скриншот…</i>")
+        await ai_access.edit_service(memory, msg, "📸 <i>Делаю скриншот…</i>")
         data = await screenshot(urls[0])
         with TemporaryDirectory(prefix="ai-shot-") as directory:
             photo = Path(directory) / "screenshot.jpg"
@@ -345,6 +347,7 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
             )
         await asyncio.to_thread(memory.mark, msg.chat.id, sent.id, "answer")
         await msg.delete()
+        await asyncio.to_thread(memory.unmark_messages, msg.chat.id, [msg.id])
         return
     store = GuestStore(memory)
     reply = await resolve_reply(client, msg)
@@ -361,7 +364,7 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
     if not (text or quoted or filename):
         if guest:
             raise AIError("Пустой запрос.")
-        await msg.edit("💬 Задайте вопрос или ответьте на сообщение. Настройки: <code>.ai settings</code>")
+        await ai_access.edit_service(memory, msg, "💬 Задайте вопрос или ответьте на сообщение. Настройки: <code>.ai settings</code>")
         return
     image = not guest and bool(IMAGE.match(text or quoted))
     sticker = getattr(media_source, "sticker", None)
@@ -372,7 +375,7 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
         prompt = f"{prompt}\n\nQuoted message:\n{quoted}" if prompt else quoted
 
     if not guest:
-        await msg.edit(f"{GEMINI} <i>Думаю…</i>")
+        await ai_access.edit_service(memory, msg, f"{GEMINI} <i>Думаю…</i>")
     chat = msg.chat.id
     thread = getattr(msg, "message_thread_id", None)
     settings = await asyncio.to_thread(memory.settings)
@@ -446,6 +449,7 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
             await asyncio.to_thread(memory.mark, chat, sent.id, "answer")
             ids = [sent.id]
             await msg.delete()
+            await asyncio.to_thread(memory.unmark_messages, chat, [msg.id])
             answer = "[Image generated]"
         else:
             answer = result["text"]
@@ -472,11 +476,11 @@ async def ai_reply(client: Client, msg: Message):
     if not msg.text or msg.text.startswith(tuple(PREFIXES)) or not memory.path.exists():
         return
     kind = await asyncio.to_thread(memory.kind, msg.chat.id, msg.reply_to_message_id)
-    if kind:
+    if kind and kind != "service":
         await handle(client, msg, kind)
 
 
-async def clean_answers(client, msg, value):
+async def clean_messages(client, msg, value):
     cutoff = None
     if value:
         match = re.fullmatch(r"([1-9][0-9]{0,5})([mhd])", value.lower())
@@ -487,10 +491,10 @@ async def clean_answers(client, msg, value):
 
     chat = msg.chat.id
     thread = getattr(msg, "message_thread_id", None)
-    ids = await asyncio.to_thread(memory.answer_ids, chat)
+    ids = await asyncio.to_thread(memory.message_ids, chat)
     deleted = pending = 0
     if ids:
-        await msg.edit("🧹 Проверяю ответы ИИ…")
+        await ai_access.edit_service(memory, msg, "🧹 Проверяю сообщения ИИ…")
     for start in range(0, len(ids), 100):
         batch = ids[start:start + 100]
         try:
@@ -518,14 +522,15 @@ async def clean_answers(client, msg, value):
                     targets = confirmed
                 deleted += len(targets)
             if stale or targets:
-                await asyncio.to_thread(memory.unmark_answers, chat, stale + targets)
+                await asyncio.to_thread(memory.unmark_messages, chat, stale + targets)
         except Exception as exc:
             logger.warning("AI cleanup interrupted (%s)", type(exc).__name__)
             raise AIError(f"Очистка прервана. Подтверждено удалений: {deleted}. Повтори команду позже.") from None
     if pending:
-        await msg.edit(f"🧹 Удалено ответов ИИ: {deleted}. Не удалось подтвердить удаление: {pending}.")
+        await ai_access.edit_service(memory, msg, f"🧹 Удалено сообщений ИИ: {deleted}. Не удалось подтвердить удаление: {pending}.")
     else:
-        await msg.edit(f"🧹 Удалено ответов ИИ: {deleted}." if deleted else "🧹 Подходящих ответов ИИ нет.")
+        await ai_access.edit_service(memory, msg, f"🧹 Удалено сообщений ИИ: {deleted}." if deleted else "🧹 Подходящих сообщений ИИ нет.")
+        ai_access.expire_notice(memory, msg)
 
 
 async def handle(client, msg, kind=None):
@@ -545,7 +550,7 @@ async def handle(client, msg, kind=None):
                     or getattr(msg, "via_bot", None) or getattr(msg, "sender_chat", None)):
                 return
             async with gate(msg.chat.id).turn():
-                await clean_answers(client, msg, value)
+                await clean_messages(client, msg, value)
         elif action in ("auth", "callback"):
             await authenticate(client, msg, action, value)
         elif action == "guests" and not value:
@@ -560,21 +565,21 @@ async def handle(client, msg, kind=None):
             await show_menu(msg, "system")
         elif action in ("model", "memory", "pause", "mode", "system"):
             await asyncio.to_thread(memory.set, action, preference(action, value))
-            await msg.edit(f"✅ Настройка <code>{action}</code> сохранена. <code>.ai settings</code>")
+            await ai_access.edit_service(memory, msg, f"✅ Настройка <code>{action}</code> сохранена. <code>.ai settings</code>")
         else:
             async with gate(msg.chat.id).turn():
                 if action in ("clear", "reset") and not value:
                     await asyncio.to_thread(memory.clear, msg.chat.id)
-                    await msg.edit("🧹 Диалог в этом чате очищен.")
+                    await ai_access.edit_service(memory, msg, "🧹 Диалог в этом чате очищен.")
                 else:
                     await answer_chat(client, msg, text)
     except AIError as exc:
-        await msg.edit("❌ " + escape(str(exc)))
+        await ai_access.edit_service(memory, msg, "❌ " + escape(str(exc)))
     except asyncio.TimeoutError:
-        await msg.edit("⌛ Antigravity не ответил вовремя.")
+        await ai_access.edit_service(memory, msg, "⌛ Antigravity не ответил вовремя.")
     except Exception as exc:
         logger.error("AI command failed (%s)", type(exc).__name__)
-        await msg.edit("❌ Не удалось выполнить команду. Проверьте Antigravity и .ai settings")
+        await ai_access.edit_service(memory, msg, "❌ Не удалось выполнить команду. Проверьте Antigravity и .ai settings")
 
 
 def validate_picture(path):
