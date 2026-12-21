@@ -9,6 +9,7 @@ __HELP__ = (
     "Ответьте на сообщение Gemini без команды, чтобы продолжить диалог.\n"
     "<code>.ai guests</code> — Гостевой режим и лимиты\n"
     "<code>.ai auth</code> — Войти через Избранное\n"
+    "<code>.ai clean [1h]</code> — Удалить ответы ИИ в этом чате или теме\n"
     "<code>.ai clear</code> — Очистить диалог"
 )
 
@@ -475,6 +476,58 @@ async def ai_reply(client: Client, msg: Message):
         await handle(client, msg, kind)
 
 
+async def clean_answers(client, msg, value):
+    cutoff = None
+    if value:
+        match = re.fullmatch(r"([1-9][0-9]{0,5})([mhd])", value.lower())
+        if not match:
+            raise AIError("Укажи период, например .ai clean 30m, .ai clean 1h или .ai clean 2d.")
+        seconds = int(match[1]) * {"m": 60, "h": 3600, "d": 86400}[match[2]]
+        cutoff = msg.date.timestamp() - seconds
+
+    chat = msg.chat.id
+    thread = getattr(msg, "message_thread_id", None)
+    ids = await asyncio.to_thread(memory.answer_ids, chat)
+    deleted = pending = 0
+    if ids:
+        await msg.edit("🧹 Проверяю ответы ИИ…")
+    for start in range(0, len(ids), 100):
+        batch = ids[start:start + 100]
+        try:
+            messages = await client.get_messages(chat, batch, replies=0)
+            targets, stale = [], []
+            for item in messages:
+                if item.id not in batch or item.id == msg.id:
+                    continue
+                if getattr(item, "empty", False):
+                    stale.append(item.id)
+                    continue
+                if (item.chat.id != chat or getattr(item, "message_thread_id", None) != thread
+                        or getattr(item.from_user, "id", None) != client.me.id):
+                    continue
+                if cutoff is not None and (not item.date or item.date.timestamp() < cutoff):
+                    continue
+                targets.append(item.id)
+            if targets:
+                count = await client.delete_messages(chat, targets, revoke=True)
+                if count != len(targets):
+                    # Telegram reports an aggregate count, not the individual IDs.
+                    check = await client.get_messages(chat, targets, replies=0)
+                    confirmed = [m.id for m in check if getattr(m, "empty", False) and m.id in targets]
+                    pending += len(targets) - len(confirmed)
+                    targets = confirmed
+                deleted += len(targets)
+            if stale or targets:
+                await asyncio.to_thread(memory.unmark_answers, chat, stale + targets)
+        except Exception as exc:
+            logger.warning("AI cleanup interrupted (%s)", type(exc).__name__)
+            raise AIError(f"Очистка прервана. Подтверждено удалений: {deleted}. Повтори команду позже.") from None
+    if pending:
+        await msg.edit(f"🧹 Удалено ответов ИИ: {deleted}. Не удалось подтвердить удаление: {pending}.")
+    else:
+        await msg.edit(f"🧹 Удалено ответов ИИ: {deleted}." if deleted else "🧹 Подходящих ответов ИИ нет.")
+
+
 async def handle(client, msg, kind=None):
     parts = (msg.text or "").split(maxsplit=1)
     text = parts[1].strip() if len(parts) == 2 else ""
@@ -487,6 +540,12 @@ async def handle(client, msg, kind=None):
                 await answer_chat(client, msg, msg.text.strip())
         elif kind:
             await select_menu(client, msg, kind, msg.text.strip())
+        elif action == "clean":
+            if (not msg.from_user or msg.from_user.id != client.me.id or getattr(msg, "forward_origin", None)
+                    or getattr(msg, "via_bot", None) or getattr(msg, "sender_chat", None)):
+                return
+            async with gate(msg.chat.id).turn():
+                await clean_answers(client, msg, value)
         elif action in ("auth", "callback"):
             await authenticate(client, msg, action, value)
         elif action == "guests" and not value:

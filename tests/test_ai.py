@@ -81,6 +81,69 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         await ai.ai_handler(self.client, self.msg)
         return self.msg.edit.call_args.args[0]
 
+    async def test_clean_hour_scope(self):
+        self.msg.date = ai.datetime.fromtimestamp(10000, ai.timezone.utc)
+        self.store.save(1, [], "question", "answer", 1000)
+        for mid in range(1, 7):
+            self.store.mark(1, mid, "answer")
+        self.store.mark(1, 7, "settings")
+        self.store.mark(2, 1, "answer")
+
+        def answer(mid, age=0, topic=7, author=1, chat=1):
+            return SimpleNamespace(id=mid, date=ai.datetime.fromtimestamp(10000 - age, ai.timezone.utc),
+                                   chat=SimpleNamespace(id=chat), from_user=SimpleNamespace(id=author),
+                                   message_thread_id=topic)
+
+        self.client.get_messages.return_value = [
+            answer(1, 3600), answer(2, 3601), answer(3, topic=8), answer(4, author=2),
+            answer(5, chat=2), SimpleNamespace(id=6, empty=True), answer(7),
+        ]
+        self.client.delete_messages.return_value = 1
+        self.assertIn("1", await self.send(".ai clean 1h"))
+        self.client.delete_messages.assert_awaited_once_with(1, [1], revoke=True)
+        self.assertEqual(self.store.answer_ids(1), [5, 4, 3, 2])
+        self.assertEqual(self.store.kind(1, 7), "settings")
+        self.assertEqual(self.store.kind(2, 1), "answer")
+        self.assertTrue(self.store.history(1, Settings()))
+        self.request.assert_not_awaited()
+
+    async def test_clean_batches_and_partial_failure(self):
+        self.msg.message_thread_id = None
+        self.msg.id = 200
+        for mid in range(1, 102):
+            self.store.mark(1, mid, "answer")
+
+        async def messages(chat, ids, replies):
+            return [SimpleNamespace(id=mid, chat=self.msg.chat, from_user=self.client.me) for mid in ids]
+
+        self.client.get_messages.side_effect = messages
+        self.client.delete_messages.side_effect = [100, RuntimeError("private")]
+        with self.assertLogs(ai.logger, level="WARNING"):
+            result = await self.send(".ai clean")
+        self.assertIn("100", result)
+        self.assertNotIn("private", result)
+        self.assertEqual(self.store.answer_ids(1), [1])
+
+    async def test_clean_rechecks_partial_delete(self):
+        for mid in (1, 2):
+            self.store.mark(1, mid, "answer")
+        answers = [SimpleNamespace(id=mid, chat=self.msg.chat, from_user=self.client.me,
+                                   message_thread_id=7) for mid in (1, 2)]
+        self.client.get_messages.side_effect = [answers, [SimpleNamespace(id=1, empty=True), answers[1]]]
+        self.client.delete_messages.return_value = 1
+        self.assertIn("Не удалось подтвердить", await self.send(".ai clean"))
+        self.assertEqual(self.store.answer_ids(1), [2])
+
+    async def test_clean_rejects_bad_duration_and_forward(self):
+        self.store.mark(1, 1, "answer")
+        for value in ("0h", "1", "-1h", "all", "1h extra"):
+            self.assertIn("период", await self.send(".ai clean " + value))
+        self.msg.forward_origin = SimpleNamespace()
+        await self.send(".ai clean")
+        self.client.get_messages.assert_not_awaited()
+        self.client.delete_messages.assert_not_awaited()
+        self.request.assert_not_awaited()
+
     async def test_owner_limits(self):
         data = {"groups": [
             {"name": "Gemini", "buckets": [
