@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from tests.stubs import install_pyrogram_stubs
 
@@ -65,6 +65,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.store = Memory(Path(temp.name) / "db")
         self.request = AsyncMock(return_value={"text": "<reply>&", "model": "auto"})
         self.client = AsyncMock()
+        self.client.search_messages = MagicMock()
         self.client.send_message.return_value = SimpleNamespace(id=30)
         self.client.send_photo.return_value = SimpleNamespace(id=31)
         self.client.me = SimpleNamespace(id=1)
@@ -103,6 +104,65 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         delay.assert_awaited_once_with(10)
         self.msg.delete.assert_awaited_once()
         self.assertIsNone(self.store.kind(1, self.msg.id))
+
+    async def test_clean_untracked_reports(self):
+        report = (
+            "✅ 👥 Управление гостями · 🟢 вкл.\n"
+            "👤 Пользователей: 7 · 💬 Диалогов: 0\n"
+            "📊 Сегодня: 54/1000 · ⚡ 406799 ток.\n"
+            "🚫 Запрещённых чатов: 0 · Здесь: вкл.\n"
+            "🤖 gemini-helium-medium Gemini Helium (Medium) · low\n"
+            "По умолчанию: 20/сутки, 15 сек., 2000 символов, 10 МБ\n"
+            "Пауза: 1.5 ч. · Europe/Moscow"
+        )
+        quota = ("📊 Остаток квоты Antigravity\n\nGemini Models\n⏳ 5 часов · 78%\n"
+                 "   ↳ сброс через 2 ч. 35 мин.\n📅 Неделя · 64%\n   ↳ время сброса неизвестно")
+        self.msg.date = ai.datetime.fromtimestamp(10000, ai.timezone.utc)
+
+        def item(mid, text, author=1, topic=7, age=10, forwarded=False):
+            return SimpleNamespace(id=mid, text=text, chat=self.msg.chat, from_user=SimpleNamespace(id=author),
+                                   message_thread_id=topic, forward_origin=forwarded,
+                                   date=ai.datetime.fromtimestamp(10000 - age, ai.timezone.utc))
+
+        history = [item(1, report), item(2, quota), item(3, report, author=2), item(4, quota, topic=9),
+                   item(5, quota, age=3601), item(6, report, forwarded=True), item(7, report + "\nобсудим?"),
+                   item(8, "📊 Остаток квоты Antigravity\nЧто это?"), item(9, report)]
+
+        async def search(chat, query, from_user):
+            for entry in history:
+                if query in entry.text:
+                    yield entry
+
+        async def messages(chat, ids, replies):
+            return [item(9, "Теперь обычное сообщение") if m.id == 9 else m for m in history if m.id in ids]
+
+        self.client.search_messages = search
+        self.client.get_messages.side_effect = messages
+        self.client.delete_messages.return_value = 2
+        await self.send(".ai clean 1h")
+        self.client.delete_messages.assert_awaited_once_with(1, [1, 2], revoke=True)
+
+    async def test_clean_search_failure_still_deletes_tracked_messages(self):
+        self.store.mark(1, 3, "service")
+        self.client.search_messages.side_effect = RuntimeError("private")
+        self.client.get_messages.return_value = [
+            SimpleNamespace(id=3, chat=self.msg.chat, from_user=self.client.me, message_thread_id=7)
+        ]
+        self.client.delete_messages.return_value = 1
+        with self.assertLogs(ai.logger, level="WARNING"):
+            result = await self.send(".ai clean")
+        self.assertIn("старые отчёты", result)
+        self.assertNotIn("private", result)
+        self.client.delete_messages.assert_awaited_once_with(1, [3], revoke=True)
+
+    def test_old_guest_reports(self):
+        for text in (
+            "📊 Сегодня\n@alice · 5 запросов · ⚡ 1000",
+            "📋 Последние запросы\n21.12 14:02 @alice (42) · Чат (-100) · ok · ⚡ 52",
+            "👤 @alice\n🟢 Доступ разрешён\n📊 Использовано: 7/20\n⚡ Осталось: 13"
+            "\n⏳ Интервал: 15 сек.\n🔄 Обновление через 1 ч. 35 мин.",
+        ):
+            self.assertTrue(ai.ai_cleanup.old_report(SimpleNamespace(text=text)))
 
     async def test_clean_hour_scope(self):
         self.msg.date = ai.datetime.fromtimestamp(10000, ai.timezone.utc)

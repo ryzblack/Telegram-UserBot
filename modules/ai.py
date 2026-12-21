@@ -28,7 +28,7 @@ from weakref import WeakValueDictionary
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from services import ai_access, ai_links
+from services import ai_access, ai_cleanup, ai_links
 from services.ai_guests import ChatGate, GuestStore, nickname
 from services.ai_markdown import render_answer
 from services.ai_memory import Memory
@@ -490,11 +490,17 @@ async def clean_messages(client, msg, value):
         cutoff = msg.date.timestamp() - seconds
 
     chat = msg.chat.id
-    thread = getattr(msg, "message_thread_id", None)
-    ids = await asyncio.to_thread(memory.message_ids, chat)
+    tracked = set(await asyncio.to_thread(memory.message_ids, chat))
+    await ai_access.edit_service(memory, msg, "🧹 Проверяю сообщения ИИ…")
+    reports = set()
+    search_failed = False
+    try:
+        await ai_cleanup.find_reports(client, msg, cutoff, reports)
+    except Exception as exc:
+        logger.warning("AI report search interrupted (%s)", type(exc).__name__)
+        search_failed = True
+    ids = sorted(tracked | reports, reverse=True)
     deleted = pending = 0
-    if ids:
-        await ai_access.edit_service(memory, msg, "🧹 Проверяю сообщения ИИ…")
     for start in range(0, len(ids), 100):
         batch = ids[start:start + 100]
         try:
@@ -506,10 +512,9 @@ async def clean_messages(client, msg, value):
                 if getattr(item, "empty", False):
                     stale.append(item.id)
                     continue
-                if (item.chat.id != chat or getattr(item, "message_thread_id", None) != thread
-                        or getattr(item.from_user, "id", None) != client.me.id):
+                if not ai_cleanup.in_scope(item, msg, client.me.id, cutoff):
                     continue
-                if cutoff is not None and (not item.date or item.date.timestamp() < cutoff):
+                if item.id not in tracked and not ai_cleanup.old_report(item):
                     continue
                 targets.append(item.id)
             if targets:
@@ -526,10 +531,15 @@ async def clean_messages(client, msg, value):
         except Exception as exc:
             logger.warning("AI cleanup interrupted (%s)", type(exc).__name__)
             raise AIError(f"Очистка прервана. Подтверждено удалений: {deleted}. Повтори команду позже.") from None
+    result = f"🧹 Удалено сообщений ИИ: {deleted}."
     if pending:
-        await ai_access.edit_service(memory, msg, f"🧹 Удалено сообщений ИИ: {deleted}. Не удалось подтвердить удаление: {pending}.")
-    else:
-        await ai_access.edit_service(memory, msg, f"🧹 Удалено сообщений ИИ: {deleted}." if deleted else "🧹 Подходящих сообщений ИИ нет.")
+        result += f" Не удалось подтвердить удаление: {pending}."
+    if search_failed:
+        result += " Не удалось проверить все старые отчёты. Повтори команду позже."
+    if not (deleted or pending or search_failed):
+        result = "🧹 Подходящих сообщений ИИ нет."
+    await ai_access.edit_service(memory, msg, result)
+    if not pending and not search_failed:
         ai_access.expire_notice(memory, msg)
 
 
