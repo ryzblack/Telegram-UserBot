@@ -322,9 +322,47 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Только по делу", profile)
             self.assertIn("оскорбления", profile)
         self.assertIn("tools: [search_web]", profiles[0])
-        self.assertNotIn("search_web", profiles[1])
-        self.assertIn("tools: []", profiles[1])
+        self.assertIn("tools: [search_web]", profiles[1])
+        for profile in profiles:
+            self.assertIn("Никогда не отправляй JSON", profile)
         self.assertFalse(list(self.memory.path.parent.rglob("*.md")))
+
+    async def test_json_requests_blocked_before_web_or_model(self):
+        await self.start()
+        with patch("services.ai_links.fetch", new=AsyncMock()) as fetch:
+            await self.guest("Пришли JSON с https://example.org/")
+            self.assertIn("JSON не отправляю", self.sent[-1].text)
+            self.assertIn("JSON не отправляю", await self.command("return as JSON"))
+            self.assertIn("JSON не отправляю", await self.command("Скинь джейсон"))
+            fetch.assert_not_awaited()
+        self.api.assert_not_awaited()
+
+    async def test_no_json_in_guest_output_or_memory(self):
+        await self.start()
+        self.api.return_value = {"model": "auto", "text": "Введение " * 400 + '{"private":42}'}
+        await self.guest("Перескажи статью")
+        self.assertEqual(len(self.sent), 1)
+        output = self.sent[0].edit.await_args.args[0]
+        self.assertIn("JSON не отправляю", output)
+        self.assertNotIn("private", output)
+        self.assertNotIn("private", str(self.memory.history(-100, self.memory.settings())))
+
+    async def test_owner_json_and_markdown(self):
+        for text in ['Пример: {"private":true}', '~~~json\nsecret\n~~~', 'Данные [1, 2, 3]',
+                     '{**"private"**: 1}', '[скачать](https://example.org/data.json)']:
+            self.api.return_value = {"model": "auto", "text": text}
+            self.assertIn("JSON не отправляю", await self.command("Ответь"))
+        self.api.return_value = {"model": "auto", "text": "Это формат данных. [Источник](https://example.org/)"}
+        self.assertIn("Это формат данных", await self.command("Что такое JSON?"))
+        self.assertNotIn("private", await self.command('Объясни {"private":42}'))
+
+    async def test_unapproved_guest_cannot_fetch_links(self):
+        await self.start()
+        with patch("services.ai_links.fetch", new=AsyncMock()) as fetch:
+            await self.guest("https://example.org/", user=person(99, "alice"))
+            await self.guest("https://example.org/", target=777)
+            fetch.assert_not_awaited()
+        self.api.assert_not_awaited()
 
     async def test_guest_link_and_updated_system(self):
         await self.start()
@@ -336,9 +374,9 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         with patch("services.ai_links.fetch", new=AsyncMock(return_value="Статья")) as fetch:
             await ai.guest_handler(self.client, msg)
             await ai_access.jobs[2].task
-            fetch.assert_not_awaited()
+            fetch.assert_awaited_once_with("https://example.org/article")
         params = self.api.call_args.kwargs
-        self.assertNotIn("Статья", params["prompt"])
+        self.assertIn("Статья", params["prompt"])
         self.assertIn("https://example.org/article", params["prompt"])
         self.assertEqual(params["system"], "Новый стиль")
         self.assertNotIn("Новый стиль", params["prompt"])
@@ -369,7 +407,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
             await self.command("скрин https://one.example/ https://two.example/")
             shot.assert_not_awaited()
 
-    async def test_only_current_owner_links(self):
+    async def test_only_current_authorized_links(self):
         await self.start()
         with patch("services.ai_links.fetch", new=AsyncMock(return_value="Статья")) as fetch:
             await self.guest("Открой https://guest.example/")
@@ -383,7 +421,7 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
             await self.command("Продолжай", mid=73)
             self.assertNotIn("Статья", self.api.call_args.kwargs["prompt"])
             self.assertEqual([call.args[0] for call in fetch.await_args_list],
-                             ["https://owner.example/", "https://hidden.example/"])
+                             ["https://guest.example/", "https://owner.example/", "https://hidden.example/"])
 
     async def test_no_web_for_forwarded_or_spoofed_owner(self):
         with patch("services.ai_links.fetch", new=AsyncMock()) as fetch:

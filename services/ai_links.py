@@ -1,4 +1,4 @@
-"""Read bounded public web excerpts for the owner’s current message without giving agy network tools."""
+"""Read bounded public web excerpts for the current authorized message without giving agy direct URL access."""
 
 import asyncio
 import ipaddress
