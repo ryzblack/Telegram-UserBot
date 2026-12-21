@@ -10,6 +10,23 @@ from pathlib import Path
 import tiktoken
 
 
+GUEST_SCHEMA = """
+CREATE TABLE IF NOT EXISTS guests (
+    uid INTEGER PRIMARY KEY, name TEXT, allowed INTEGER DEFAULT 1,
+    daily INTEGER DEFAULT 20, cooldown INTEGER DEFAULT 15, muted REAL DEFAULT 0,
+    last REAL DEFAULT 0, reset REAL DEFAULT 0, strikes TEXT DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS guest_blocks (chat INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS shared_sessions (chat INTEGER PRIMARY KEY, session TEXT, owner_at REAL);
+CREATE TABLE IF NOT EXISTS shared_answers (
+    chat INTEGER, message INTEGER, session TEXT, PRIMARY KEY(chat, message));
+CREATE TRIGGER IF NOT EXISTS discard_session_answers AFTER DELETE ON shared_sessions
+BEGIN DELETE FROM shared_answers WHERE chat=OLD.chat; END;
+CREATE TABLE IF NOT EXISTS guest_usage (
+    stamp REAL, uid INTEGER, name TEXT, chat INTEGER, title TEXT, status TEXT, tokens INTEGER);
+CREATE INDEX IF NOT EXISTS guest_day ON guest_usage(stamp);
+"""
+
+
 @dataclass
 class Settings:
     model: str = "auto"
@@ -17,6 +34,11 @@ class Settings:
     pause: float = 1.5
     mode: str = "medium"
     system: str = ""
+    guests: bool = False
+    guest_limit: int = 100
+    guest_timezone: str = "Europe/Moscow"
+    guest_model: str = ""
+    guest_mode: str = "low"
 
     def __post_init__(self):
         # Migrate the former presentation styles to CLI reasoning effort.
@@ -41,8 +63,11 @@ def trim(turns, limit):
 class Memory:
     def __init__(self, path="ai.sqlite3"):
         self.path = Path(path)
+        self.initialized = False
 
     def connect(self):
+        if self.initialized:
+            return sqlite3.connect(self.path)
         try:
             self.path.touch(mode=0o600, exist_ok=False)
         except FileExistsError:
@@ -53,6 +78,8 @@ class Memory:
             chat INTEGER PRIMARY KEY, updated REAL, history TEXT)""")
         db.execute("""CREATE TABLE IF NOT EXISTS ai_messages (
             chat INTEGER, message INTEGER, kind TEXT, PRIMARY KEY(chat, message))""")
+        db.executescript(GUEST_SCHEMA)
+        self.initialized = True
         return db
 
     def mark(self, chat, message, kind):
@@ -64,9 +91,11 @@ class Memory:
             row = db.execute("SELECT kind FROM ai_messages WHERE chat=? AND message=?", (chat, message)).fetchone()
             return row[0] if row else None
 
-    def settings(self):
-        with closing(self.connect()) as db:
-            return Settings(**{k: json.loads(v) for k, v in db.execute("SELECT * FROM preferences")})
+    def settings(self, db=None):
+        if db is None:
+            with closing(self.connect()) as connection:
+                return self.settings(connection)
+        return Settings(**{k: json.loads(v) for k, v in db.execute("SELECT * FROM preferences")})
 
     def set(self, name, value):
         if name not in asdict(Settings()):
@@ -76,6 +105,7 @@ class Memory:
 
     def clear(self, chat):
         with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM shared_sessions WHERE chat=?", (chat,))
             db.execute("DELETE FROM dialogs WHERE chat = ?", (chat,))
 
     def history(self, chat, settings):

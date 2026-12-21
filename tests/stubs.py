@@ -3,6 +3,9 @@ import types
 
 
 class DummyFilter:
+    def __or__(self, other):
+        return self
+
     def __and__(self, other):
         return self
 
@@ -16,6 +19,7 @@ class DummyClient:
 class DummyFilters:
     me = DummyFilter()
     reply = DummyFilter()
+    incoming = DummyFilter()
 
     @staticmethod
     def command(*args, **kwargs):
