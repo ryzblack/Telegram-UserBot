@@ -5,12 +5,15 @@ services:
     restart: unless-stopped
     working_dir: /app
     depends_on:
+      playwright:
+        condition: service_started
       antigravity:
         condition: service_started
     environment:
       ANTIGRAVITY_DIR: /exchange
     volumes:
       - .:/app
+      - browser_data:/browser
       - antigravity_data:/exchange
 
   antigravity:
@@ -23,6 +26,21 @@ services:
       - antigravity_data:/exchange
       - antigravity_home:/home/agy
 
+  playwright:
+    build:
+      context: .
+      dockerfile: Dockerfile.playwright
+    network_mode: none
+    init: true
+    restart: unless-stopped
+    mem_limit: 1g
+    pids_limit: 160
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - browser_data:/browser
+
 volumes:
+  browser_data:
   antigravity_data:
   antigravity_home:

@@ -318,26 +318,80 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         for profile in profiles:
             self.assertIn("Только по делу", profile)
             self.assertIn("оскорбления", profile)
+        self.assertIn("tools: [search_web]", profiles[0])
+        self.assertNotIn("search_web", profiles[1])
         self.assertIn("tools: []", profiles[1])
         self.assertFalse(list(self.memory.path.parent.rglob("*.md")))
 
     async def test_guest_link_and_updated_system(self):
         await self.start()
         await self.command("system Новый стиль")
-        msg = message(71, self.friend, "Сделай выжимку", 10)
+        msg = message(71, self.friend, "Сделай выжимку https://example.org/article", 10)
         msg.web_page_preview = NS(webpage=NS(url="https://example.org/article"))
         msg.media = "web_page_preview"
         msg.entities = [NS(url="https://example.org/article")]
         with patch("services.ai_links.fetch", new=AsyncMock(return_value="Статья")) as fetch:
             await ai.guest_handler(self.client, msg)
             await ai_access.jobs[2].task
-            fetch.assert_awaited_once()
+            fetch.assert_not_awaited()
         params = self.api.call_args.kwargs
-        self.assertIn("Статья", params["prompt"])
+        self.assertNotIn("Статья", params["prompt"])
         self.assertIn("https://example.org/article", params["prompt"])
         self.assertEqual(params["system"], "Новый стиль")
         self.assertNotIn("Новый стиль", params["prompt"])
         self.assertNotIn("Статья", str(self.memory.history(-100, self.memory.settings())))
+
+    async def test_owner_screenshot(self):
+        async def send_photo(chat, path, **kwargs):
+            self.assertEqual(Path(path).read_bytes(), b"photo")
+            return NS(id=102)
+
+        self.client.send_photo.side_effect = send_photo
+        with patch.object(ai, "screenshot", new=AsyncMock(return_value=b"photo")) as shot:
+            await self.command("Сделай скриншот сайта https://example.org/")
+            shot.assert_awaited_once_with("https://example.org/")
+        self.api.assert_not_awaited()
+        self.client.send_photo.assert_awaited_once()
+        self.assertFalse(Path(self.client.send_photo.await_args.args[1]).exists())
+        self.assertEqual(self.memory.kind(-100, 102), "answer")
+
+    async def test_screenshot_requires_current_owner_url(self):
+        await self.start()
+        with patch.object(ai, "screenshot", new=AsyncMock()) as shot:
+            await self.guest("Сделай скрин https://guest.example/")
+            msg = message(72, self.owner, ".ai screenshot", 77)
+            msg.reply_to_message.text = "https://guest.example/"
+            await ai.ai_handler(self.client, msg)
+            self.assertIn("одну ссылку", msg.edit.await_args.args[0])
+            await self.command("скрин https://one.example/ https://two.example/")
+            shot.assert_not_awaited()
+
+    async def test_only_current_owner_links(self):
+        await self.start()
+        with patch("services.ai_links.fetch", new=AsyncMock(return_value="Статья")) as fetch:
+            await self.guest("Открой https://guest.example/")
+            msg = message(72, self.owner, ".ai Прочитай https://owner.example/", 77)
+            msg.reply_to_message.text = "https://quoted.example/"
+            msg.entities = [NS(url="https://hidden.example/")]
+            msg.web_page_preview = NS(webpage=NS(url="https://preview.example/"))
+            await ai.ai_handler(self.client, msg)
+            self.assertIn("Статья", self.api.call_args.kwargs["prompt"])
+            self.assertFalse(self.api.call_args.kwargs["guest"])
+            await self.command("Продолжай", mid=73)
+            self.assertNotIn("Статья", self.api.call_args.kwargs["prompt"])
+            self.assertEqual([call.args[0] for call in fetch.await_args_list],
+                             ["https://owner.example/", "https://hidden.example/"])
+
+    async def test_no_web_for_forwarded_or_spoofed_owner(self):
+        with patch("services.ai_links.fetch", new=AsyncMock()) as fetch:
+            msg = message(72, self.owner, ".ai https://example.org/")
+            msg.forward_origin = NS()
+            await ai.ai_handler(self.client, msg)
+            msg.forward_origin = None
+            msg.from_user = person(2, "boss")
+            await ai.ai_handler(self.client, msg)
+            fetch.assert_not_awaited()
+            self.api.assert_not_awaited()
 
     async def test_cli_profile(self):
         output = json.dumps({"event":"result","result":{"status":"SUCCESS","response":"ok"}})

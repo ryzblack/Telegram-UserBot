@@ -1,0 +1,9 @@
+FROM node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-color-emoji python3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm install -g @playwright/mcp@0.0.88 && npm cache clean --force
+RUN install -d -o node /browser
+USER node:root
+WORKDIR /tmp
+COPY services/ai_browser.py services/browser-init.js /opt/
+CMD ["python3", "/opt/ai_browser.py"]

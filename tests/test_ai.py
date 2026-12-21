@@ -81,6 +81,45 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         await ai.ai_handler(self.client, self.msg)
         return self.msg.edit.call_args.args[0]
 
+    async def test_owner_limits(self):
+        data = {"groups": [
+            {"name": "Gemini", "buckets": [
+                {"window": "5h", "remaining_fraction": 0.427, "reset_time": "2099-01-01T10:00:00Z"},
+                {"window": "weekly", "remaining_fraction": 0},
+            ]},
+            {"name": "Claude & GPT", "buckets": [{"id": "3p-weekly", "remaining_fraction": 1}]},
+        ]}
+        payload = json.dumps({"status": "SUCCESS", "command": {"data": data}})
+        with patch.object(agy, "run", return_value=(0, payload, "")) as run:
+            self.request.return_value = await agy.dispatch("usage")
+            run.assert_awaited_once_with("usage", "--json")
+        output = await self.send(".ai limits")
+        self.request.assert_awaited_once_with("usage")
+        for value in ("Gemini", "Claude &amp; GPT", "5 часов", "Неделя", "42.7%", "<b>0%</b>",
+                      "100%", "сброс через", "время сброса неизвестно", "нет данных"):
+            self.assertIn(value, output)
+
+    async def test_missing_fraction_and_usage_failures(self):
+        payload = {"command": {"data": {"groups": [
+            {"name": "Gemini", "buckets": [{"window": "weekly"}, {"window": "5h"}]}
+        ]}}, "response": "Gemini\t Weekly Limit Remaining\t 0%\t\n"}
+        with patch.object(agy, "run", return_value=(0, json.dumps(payload), "")):
+            result = await agy.dispatch("usage")
+            self.assertEqual(result["Gemini"]["weekly"][0], 0)
+            self.assertIsNone(result["Gemini"]["5h"][0])
+        for response, error in [((1, "", "Please sign in secret"), "ai auth"),
+                                ((0, "secret", ""), "не вернул")]:
+            with patch.object(agy, "run", return_value=response):
+                with self.assertRaisesRegex(agy.AIError, error) as caught:
+                    await agy.dispatch("usage")
+                self.assertNotIn("secret", str(caught.exception))
+
+    def test_limit_countdown(self):
+        now = ai.datetime.fromisoformat("2026-12-01T00:00:00+00:00")
+        self.assertEqual(ai.reset_delay("2026-12-02T03:02:01+01:00", now), "сброс через 1 д. 2 ч. 3 мин.")
+        self.assertIn("неизвестно", ai.reset_delay("invalid", now))
+        self.assertIn("наступил", ai.reset_delay("2026-11-30T12:00:00Z", now))
+
     async def test_auth_private_and_redacted(self):
         self.msg.chat.id = -100
         for action in ["auth", "callback private"]:
