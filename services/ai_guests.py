@@ -116,7 +116,7 @@ class GuestStore:
 
     def manage(self, db, cfg, now, action, uid, name, value):
         if action == "allow":
-            db.execute("""INSERT INTO guests(uid,name) VALUES (?,?) ON CONFLICT(uid)
+            db.execute("""INSERT INTO guests(uid,name,cooldown) VALUES (?,?,0) ON CONFLICT(uid)
                           DO UPDATE SET allowed=1,name=excluded.name""", (uid, name))
         row = db.execute("SELECT * FROM guests WHERE uid=? AND allowed", (uid,)).fetchone()
         if not row:
@@ -158,7 +158,7 @@ class GuestStore:
         wait = math.ceil(row["last"] + row["cooldown"] - now)
         if not session:
             reason = "🔒 Диалог завершён. Начать новый диалог может только владелец."
-        elif wait > 0:
+        elif row["cooldown"] and wait > 0:
             reason = f"⏳ Подожди ещё {wait} сек."
         elif row["daily"] and used >= row["daily"]:
             reason = f"🚫 Дневной лимит исчерпан ({used}/{row['daily']}). Обновление через {left}."
@@ -208,7 +208,7 @@ class GuestStore:
                 f"📊 Сегодня: {count}/{cfg.guest_limit or '∞'} · ⚡ {tokens} ток.\n"
                 f"🚫 Запрещённых чатов: {blocked} · Здесь: {'вкл.' if self.enabled(db,cfg,chat) else 'выкл.'}\n"
                 f"🤖 {cfg.guest_model or cfg.model} · {cfg.guest_mode}\n"
-                f"По умолчанию: 20/сутки, 15 сек., 2000 символов, 10 МБ\n"
+                f"По умолчанию: 20/сутки, 0 сек., 2000 символов, 10 МБ\n"
                 f"Пауза: {cfg.pause:g} ч. · {cfg.guest_timezone}")
 
 

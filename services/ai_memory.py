@@ -13,7 +13,7 @@ import tiktoken
 GUEST_SCHEMA = """
 CREATE TABLE IF NOT EXISTS guests (
     uid INTEGER PRIMARY KEY, name TEXT, allowed INTEGER DEFAULT 1,
-    daily INTEGER DEFAULT 20, cooldown INTEGER DEFAULT 15, muted REAL DEFAULT 0,
+    daily INTEGER DEFAULT 20, cooldown INTEGER DEFAULT 0, muted REAL DEFAULT 0,
     last REAL DEFAULT 0, reset REAL DEFAULT 0, strikes TEXT DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS guest_blocks (chat INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS shared_sessions (chat INTEGER PRIMARY KEY, session TEXT, owner_at REAL);
@@ -79,6 +79,12 @@ class Memory:
         db.execute("""CREATE TABLE IF NOT EXISTS ai_messages (
             chat INTEGER, message INTEGER, kind TEXT, PRIMARY KEY(chat, message))""")
         db.executescript(GUEST_SCHEMA)
+        # Existing installations stored a 15-second delay on every guest.
+        # Run once so later manual cooldowns survive restarts.
+        with db:
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                db.execute("UPDATE guests SET cooldown=0, last=0")
+                db.execute("PRAGMA user_version=1")
         self.initialized = True
         return db
 

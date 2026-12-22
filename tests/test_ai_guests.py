@@ -2,6 +2,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, patch
@@ -61,7 +62,6 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
     async def start(self):
         await self.command("guests on")
         await self.command("allow @alice")
-        await self.command("cooldown 2 0")
         await self.command("Объясни Linux", mid=10)
         self.api.reset_mock()
 
@@ -276,6 +276,27 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.wait_for(asyncio.gather(*(j.task for j in ai_access.jobs.values())), 4)
         self.assertEqual(self.api.await_count, 4)
+
+    async def test_no_default_cooldown(self):
+        await self.start()
+        await self.guest("Первый")
+        await self.guest("Второй", target=100)
+        self.assertEqual(self.api.await_count, 2)
+        turn = json.loads(self.api.call_args.kwargs["prompt"].split("Current user:\n")[-1])
+        self.assertEqual(turn["nickname"], "@alice")
+        self.assertEqual(turn["message"], "Второй")
+        self.assertEqual(turn["reply_to"]["author"], "Gemini")
+
+    async def test_legacy_cooldown_reset_once(self):
+        await self.start()
+        with closing(self.memory.connect()) as db, db:
+            db.execute("UPDATE guests SET cooldown=15, last=123")
+            db.execute("PRAGMA user_version=0")
+        with patch.object(ai, "memory", Memory(self.memory.path)):
+            self.assertIn("Интервал: 0 сек.", await self.command("user 2"))
+            await self.command("cooldown 2 30")
+        with patch.object(ai, "memory", Memory(self.memory.path)):
+            self.assertIn("Интервал: 30 сек.", await self.command("user 2"))
 
     async def test_unmute_and_cooldown(self):
         await self.start()

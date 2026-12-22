@@ -367,7 +367,15 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>Моё имя</b>", await self.send(".ai вопрос"))
         author = SimpleNamespace(id=2, username="alice", first_name="Аня & Ко")
         self.msg.reply_to_message = SimpleNamespace(text="текст", from_user=author)
-        self.assertIn("<b>@alice</b>", await self.send(".ai объясни"))
+        self.client.me.username = "boss"
+        output = await self.send(".ai объясни")
+        self.assertIn("<b>@boss</b>\nобъясни", output)
+        self.assertIn("↪ Ответ на сообщение @alice", output)
+        turn = json.loads(self.request.call_args.kwargs["prompt"].split("Current user:\n")[-1])
+        self.assertEqual(turn, {"role": "owner", "nickname": "@boss", "message": "объясни",
+                                "reply_to": {"author": "@alice", "text": "текст"}})
+        self.assertEqual(json.loads(self.store.history(1, Settings())[-1])["user"], turn)
+        self.assertIn("<b>@alice</b>\nтекст", await self.send(".ai"))
         author.username = None
         self.assertIn("<b>Аня &amp; Ко</b>", await self.send(".ai"))
         self.msg.reply_to_message.sender_chat = SimpleNamespace(title="Новости")
