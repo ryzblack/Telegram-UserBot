@@ -381,6 +381,55 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.msg.reply_to_message.sender_chat = SimpleNamespace(title="Новости")
         self.assertIn("<b>Новости</b>", await self.send(".ai"))
 
+    async def test_photo_with_command_caption(self):
+        def download(source, file_name):
+            Path(file_name).write_bytes(b"photo")
+            return file_name
+
+        self.client.download_media.side_effect = download
+        self.msg.photo = True
+        self.msg.text = None
+        for caption, expected in ((".ai", "Describe the attached media."), (".ai Что это?", "Что это?")):
+            with self.subTest(caption=caption):
+                self.msg.caption = caption
+                sent = SimpleNamespace(id=30, edit=AsyncMock(), chat=self.msg.chat)
+                self.client.send_message.return_value = sent
+                await ai.ai_handler(self.client, self.msg)
+                self.assertIs(self.client.download_media.await_args.args[0], self.msg)
+                self.assertEqual(self.client.send_message.await_args.kwargs["reply_to_message_id"], self.msg.id)
+                self.assertIn("Думаю", self.client.send_message.await_args.args[1])
+                params = self.request.await_args.kwargs
+                self.assertFalse(params["guest"])
+                self.assertIn(expected, params["prompt"])
+                self.assertIn("input.jpg", params["prompt"])
+                self.assertFalse(Path(params["work"]).exists())
+                sent.edit.assert_awaited_once()
+                self.assertEqual(self.store.kind(1, 30), "answer")
+                self.assertIsNone(self.store.kind(1, self.msg.id))
+                self.msg.edit.assert_not_awaited()
+                self.msg.delete.assert_not_awaited()
+
+    async def test_photo_reply_without_caption_uses_new_photo(self):
+        self.store.mark(1, 42, "answer")
+        self.msg.text = self.msg.caption = None
+        self.msg.photo = True
+        self.msg.reply_to_message_id = 42
+        self.msg.reply_to_message = SimpleNamespace(id=42, text="Покажи ещё", reply_to_message_id=41)
+        self.client.send_message.return_value = SimpleNamespace(id=43, edit=AsyncMock(), chat=self.msg.chat)
+
+        def download(source, file_name):
+            Path(file_name).write_bytes(b"new")
+            return file_name
+
+        self.client.download_media.side_effect = download
+        await ai.ai_reply(self.client, self.msg)
+        self.assertIs(self.client.download_media.await_args.args[0], self.msg)
+        self.assertIn("Покажи ещё", self.request.await_args.kwargs["prompt"])
+        self.assertEqual(self.store.kind(1, 43), "answer")
+        self.msg.caption = ".ai опиши"
+        await ai.ai_reply(self.client, self.msg)
+        self.request.assert_awaited_once()
+
     async def photo_response(self, *outputs):
         self.msg.reply_to_message = SimpleNamespace(photo=True, from_user=SimpleNamespace(
             id=2, username="alice"), caption="Что это?")

@@ -334,13 +334,9 @@ async def resolve_reply(client, msg):
 
 async def answer_chat(client, msg, text, progress=None, verify=None):
     guest = verify is not None
-    if not guest and (not msg.from_user or msg.from_user.id != client.me.id
-                      or getattr(msg, "via_bot", None) or getattr(msg, "sender_chat", None)
-                      or getattr(msg, "forward_origin", None)):
-        return
     if ai_output.requests_json(text):
         raise AIError(ai_output.REFUSAL)
-    if not guest and SCREENSHOT.match(text):
+    if not guest and not progress and SCREENSHOT.match(text):
         urls = ai_links.links(msg, text)
         if len(urls) != 1:
             raise AIError("Укажи одну ссылку в самом сообщении, например .ai screenshot https://example.org/")
@@ -362,12 +358,13 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
     quoted = getattr(reply, "text", None) or getattr(reply, "caption", None) or ""
     if not guest and not text and ai_output.requests_json(quoted):
         raise AIError(ai_output.REFUSAL)
-    media_source = msg if guest else reply
+    direct = bool(attachment(msg))
+    media_source = msg if guest or direct else reply
     reply_id = getattr(reply, "id", None) or getattr(msg, "reply_to_message_id", None)
     is_answer = guest or (reply_id is not None and await asyncio.to_thread(memory.kind, msg.chat.id, reply_id) == "answer")
     author = "Gemini" if is_answer else quote_author(msg, reply)
     original = None
-    if not guest and is_answer and getattr(reply, "reply_to_message_id", None) and not attachment(reply):
+    if not guest and not direct and is_answer and getattr(reply, "reply_to_message_id", None) and not attachment(reply):
         original = await resolve_reply(client, reply)
         media_source = original
     filename = attachment(media_source)
@@ -376,15 +373,15 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
             raise AIError("Пустой запрос.")
         await ai_access.edit_service(memory, msg, "💬 Задайте вопрос или ответьте на сообщение. Настройки: <code>.ai settings</code>")
         return
-    image = not guest and bool(IMAGE.match(text or quoted))
+    image = not guest and bool(IMAGE.match(text or ("" if direct else quoted)))
     sticker = getattr(media_source, "sticker", None)
     prompt = text
-    if not text and filename and (guest or not quoted):
+    if not text and filename and (direct or not quoted):
         prompt = "Опиши стикер и объясни его смысл." if sticker else "Describe the attached media."
     if not prompt and quoted:
         prompt = "Ответь на цитируемое сообщение."
 
-    if not guest:
+    if progress is None:
         await ai_access.edit_service(memory, msg, f"{GEMINI} <i>Думаю…</i>")
     chat = msg.chat.id
     thread = getattr(msg, "message_thread_id", None)
@@ -460,22 +457,24 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
             if photo.parent != work or photo.is_symlink() or not photo.is_file():
                 raise AIError("Не удалось получить изображение.")
             sent = await client.send_photo(
-                chat, str(photo), message_thread_id=thread, reply_to_message_id=getattr(reply, "id", None),
+                chat, str(photo), message_thread_id=thread,
+                reply_to_message_id=msg.id if direct else getattr(reply, "id", None),
             )
             await asyncio.to_thread(memory.mark, chat, sent.id, "answer")
             ids = [sent.id]
-            await msg.delete()
-            await asyncio.to_thread(memory.unmark_messages, chat, [msg.id])
+            status = progress or msg
+            await status.delete()
+            await asyncio.to_thread(memory.unmark_messages, chat, [status.id])
             answer = "[Image generated]"
     if not image:
         question = text or quoted or "Что на вложении?"
-        if guest and not text:
+        if direct and not text:
             question = "Стикер" if sticker else "Изображение"
         name = author
         source = None
-        if guest or (text and reply):
+        if guest or direct or (text and reply):
             name = nickname(msg.from_user)
-            if not is_answer and (getattr(reply, "sender_chat", None)
+            if reply and not is_answer and (getattr(reply, "sender_chat", None)
                                   or getattr(getattr(reply, "from_user", None), "id", None) != msg.from_user.id):
                 source = author
         ids, answer = await send_answer(client, msg, name, question, result,
@@ -494,10 +493,13 @@ async def ai_handler(client: Client, msg: Message):
 
 @Client.on_message(filters.reply & ONLY_ME, group=1)
 async def ai_reply(client: Client, msg: Message):
-    if not msg.text or msg.text.startswith(tuple(PREFIXES)) or not memory.path.exists():
+    content = msg.text or getattr(msg, "caption", None) or ""
+    if content.startswith(tuple(PREFIXES)) or not memory.path.exists():
+        return
+    if not content and not attachment(msg):
         return
     kind = await asyncio.to_thread(memory.kind, msg.chat.id, msg.reply_to_message_id)
-    if kind and kind != "service":
+    if kind and kind != "service" and (kind == "answer" or msg.text):
         await handle(client, msg, kind)
 
 
@@ -565,21 +567,31 @@ async def clean_messages(client, msg, value):
 
 
 async def handle(client, msg, kind=None):
-    parts = (msg.text or "").split(maxsplit=1)
+    if (not msg.from_user or msg.from_user.id != client.me.id or getattr(msg, "forward_origin", None)
+            or getattr(msg, "via_bot", None) or getattr(msg, "sender_chat", None)):
+        return
+    content = msg.text or getattr(msg, "caption", None) or ""
+    parts = content.split(maxsplit=1)
     text = parts[1].strip() if len(parts) == 2 else ""
     words = text.split(maxsplit=1)
     action = words[0].lower() if words else ""
     value = words[1] if len(words) == 2 else ""
+    status = msg
     try:
-        if kind == "answer":
+        if attachment(msg):
             async with gate(msg.chat.id).turn():
-                await answer_chat(client, msg, msg.text.strip())
+                status = await client.send_message(
+                    msg.chat.id, f"{GEMINI} <i>Думаю…</i>", reply_to_message_id=msg.id,
+                    message_thread_id=getattr(msg, "message_thread_id", None),
+                )
+                await asyncio.to_thread(memory.mark, msg.chat.id, status.id, "service")
+                await answer_chat(client, msg, content.strip() if kind == "answer" else text, progress=status)
+        elif kind == "answer":
+            async with gate(msg.chat.id).turn():
+                await answer_chat(client, msg, content.strip())
         elif kind:
             await select_menu(client, msg, kind, msg.text.strip())
         elif action == "clean":
-            if (not msg.from_user or msg.from_user.id != client.me.id or getattr(msg, "forward_origin", None)
-                    or getattr(msg, "via_bot", None) or getattr(msg, "sender_chat", None)):
-                return
             async with gate(msg.chat.id).turn():
                 await clean_messages(client, msg, value)
         elif action in ("auth", "callback"):
@@ -605,12 +617,12 @@ async def handle(client, msg, kind=None):
                 else:
                     await answer_chat(client, msg, text)
     except AIError as exc:
-        await ai_access.edit_service(memory, msg, "❌ " + escape(str(exc)))
+        await ai_access.edit_service(memory, status, "❌ " + escape(str(exc)))
     except asyncio.TimeoutError:
-        await ai_access.edit_service(memory, msg, "⌛ Antigravity не ответил вовремя.")
+        await ai_access.edit_service(memory, status, "⌛ Antigravity не ответил вовремя.")
     except Exception as exc:
         logger.error("AI command failed (%s)", type(exc).__name__)
-        await ai_access.edit_service(memory, msg, "❌ Не удалось выполнить команду. Проверьте Antigravity и .ai settings")
+        await ai_access.edit_service(memory, status, "❌ Не удалось выполнить команду. Проверьте Antigravity и .ai settings")
 
 
 def validate_picture(path):
