@@ -125,27 +125,45 @@ class Login:
 login = Login()
 
 
-def collect_image(work, conversation):
+def collect_image(work, conversation, diagnostic=""):
     # Never open an arbitrary filename or URL from model output.
     if not re.fullmatch(r"[a-fA-F0-9-]{36}", conversation):
         raise AIError("CLI не вернул идентификатор изображения.")
     brain = HOME / ".gemini/antigravity-cli/brain" / conversation
+    oversized = False
     for folder in (brain, work):
         if not folder.is_dir() or folder.is_symlink():
             continue
-        for path in folder.iterdir():
-            if path.stem == "input" or path.suffix.lower() not in (".png", ".jpeg", ".jpg"):
+        # The generator may keep several attempts in the conversation directory.
+        # Never follow links to other conversations or accept a path from model text.
+        paths = folder.rglob("*") if folder == brain else folder.iterdir()
+        candidates = []
+        for path in paths:
+            if path.stem in ("input", "preview") or path.suffix.lower() not in (".png", ".jpeg", ".jpg"):
                 continue
-            if path.is_symlink() or not path.is_file() or path.stat().st_size > 10 * 1024**2:
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(folder.resolve()):
                 continue
-            if folder == brain:
-                name = "output" + path.suffix.lower()
-                with path.open("rb") as source, (work / name).open("xb") as target:
-                    shutil.copyfileobj(source, target)
-                path.unlink()
-                return name
-            return path.name
-    raise AIError("CLI не создал фото. Проверьте поддержку генерации и квоту модели.")
+            stat = path.stat()
+            if stat.st_size > 10 * 1024**2:
+                oversized = True
+            elif stat.st_size:
+                candidates.append((stat.st_mtime_ns, path))
+        if candidates:
+            _, path = max(candidates)
+            if folder == work:
+                return path.name
+            name = "output" + path.suffix.lower()
+            with path.open("rb") as source, (work / name).open("xb") as target:
+                shutil.copyfileobj(source, target)
+            path.unlink()
+            return name
+    if oversized:
+        raise AIError("Созданное изображение превышает 10 МБ.")
+    if re.search(r"quota (?:exceeded|exhausted)|resource_exhausted|rate limit exceeded|исчерпан[аы]? (?:квота|лимит)", diagnostic, re.I):
+        raise AIError("Antigravity сообщил об ограничении квоты. Проверьте .ai limits.")
+    if re.search(r"permission denied|tool (?:is )?(?:disabled|not allowed)|доступ запрещён", diagnostic, re.I):
+        raise AIError("Antigravity сообщил об отказе в доступе при генерации изображения.")
+    raise AIError("Antigravity завершил запрос без файла изображения. Попробуйте .ai /imagine с описанием.")
 
 
 LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
@@ -303,7 +321,7 @@ def chat_agent(system, guest, vision, image=False):
     tools = ["view_file"] if vision else []
     tools.append("search_web")
     if image and not guest:
-        tools.append("generate_image")
+        tools.extend(["invoke_subagent", "generate_image"])
     rules = f"excludeDefaultComponents: true\ntools: [{', '.join(tools)}]\n"
     body = (
         f"---\nname: {name}\ndescription: Telegram conversation\n{rules}---\n"
@@ -325,6 +343,14 @@ def chat_agent(system, guest, vision, image=False):
         "Никогда не отправляй JSON, даже в виде файла, ссылки на выгрузку, кода или частями. "
         "На просьбу прислать JSON откажи и предложи пересказ обычным текстом.\n"
     )
+    if image and not guest:
+        body += (
+            "Для этого запроса создай изображение. Вызови invoke_subagent с TypeName "
+            "image-generator, передай описание и пути к приложенным изображениям. "
+            "Дождись сохранения результата в каталоге артефактов текущего диалога. "
+            "Если image-generator недоступен, используй generate_image напрямую. "
+            "При ошибке сообщи её причину. Не подменяй результат описанием.\n"
+        )
     try:
         with profile.open("x", encoding="utf-8") as file:
             file.write(body)
@@ -385,7 +411,7 @@ async def chat(work, prompt, model, image, effort="medium", guest=False, system=
         if code or result.get("status") != "SUCCESS" or result.get("error"):
             raise AIError(failure(detail))
         if image:
-            return await asyncio.to_thread(collect_image, work, result.get("conversation_id", ""))
+            return await asyncio.to_thread(collect_image, work, result.get("conversation_id", ""), detail + "\n" + answer)
         if answer:
             return {"text": answer, "model": model_name(result.get("model") or selected), "effort": effort,
                     "tokens": (result.get("usage") or {}).get("total_tokens")}

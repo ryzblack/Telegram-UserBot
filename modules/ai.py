@@ -416,8 +416,8 @@ async def answer_chat(client, msg, text, progress=None, verify=None):
         lines.append(pages)
     if image:
         lines.append(
-            "Generate the requested image using the "
-            "generate_image tool. Wait for the image artifact before finishing."
+            "Delegate image creation to image-generator via invoke_subagent. "
+            "Wait for the final image artifact. Use generate_image if delegation is unavailable."
         )
     with TemporaryDirectory(prefix="ai-", dir=EXCHANGE) as directory:
         work = Path(directory).resolve()

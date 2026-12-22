@@ -717,3 +717,37 @@ else:
         name = agy.collect_image(self.work, conversation)
         self.assertEqual((self.work / name).read_bytes(), b"image")
         self.assertFalse((folder / "new.jpg").exists())
+
+    async def test_owner_image_delegation_and_nested_artifact(self):
+        conversation = "12345678-1234-1234-1234-123456789012"
+        folder = self.root / ".gemini/antigravity-cli/brain" / conversation
+        profiles = self.root / ".gemini/config/agents"
+
+        async def generate(*args, **kwargs):
+            agent = args[args.index("--agent") + 1]
+            profile = (profiles / (agent + ".md")).read_text()
+            for tool in ("invoke_subagent", "image-generator", "generate_image"):
+                self.assertIn(tool, profile)
+            (folder / "artifacts").mkdir(parents=True)
+            draft = folder / "draft.png"
+            draft.write_bytes(b"draft")
+            os.utime(draft, (1, 1))
+            (folder / "artifacts/final.png").write_bytes(b"final")
+            (folder / "empty.jpg").touch()
+            result = {"status": "SUCCESS", "conversation_id": conversation}
+            return 0, json.dumps({"event": "result", "result": result}), ""
+
+        with patch.object(agy, "run", side_effect=generate):
+            name = await agy.chat(self.work, "draw a lighthouse", "auto", True)
+        self.assertEqual((self.work / name).read_bytes(), b"final")
+        for guest in (True, False):
+            with agy.chat_agent("", guest, False) as agent:
+                self.assertNotIn("invoke_subagent", (profiles / (agent + ".md")).read_text())
+
+    async def test_missing_image_diagnostics(self):
+        conversation = "12345678-1234-1234-1234-123456789012"
+        for detail, expected in [("quota exceeded", "квоты"), ("permission denied", "доступе"),
+                                 ("", "без файла")]:
+            with self.assertRaisesRegex(agy.AIError, expected) as caught:
+                agy.collect_image(self.work, conversation, detail + " PRIVATE")
+            self.assertNotIn("PRIVATE", str(caught.exception))
