@@ -74,6 +74,68 @@ class GuestTests(unittest.IsolatedAsyncioTestCase):
         msg.edit.assert_not_awaited()
         return msg
 
+    async def test_allow_all_persists_and_requires_owner_dialog(self):
+        self.assertIn("всем", await self.command("allow all", chat=1))
+        cfg = Memory(self.memory.path).settings()
+        self.assertTrue(cfg.guests and cfg.guest_allow_all)
+        await self.guest(target=None)
+        await self.guest(target=999)
+        self.api.assert_not_awaited()
+        await self.command("Общий вопрос", mid=10)
+        self.api.reset_mock()
+        await self.guest(user=person(41, "bob"))
+        self.api.assert_awaited_once()
+        self.assertIn("Общий вопрос", self.api.call_args.kwargs["prompt"])
+        self.assertIn("@bob", await self.command("guests stats"))
+        self.assertNotIn("@bob", await self.command("users"))
+        await self.command("guests disable")
+        await self.guest(user=person(42, "mike"))
+        self.api.assert_awaited_once()
+
+    async def test_deny_all_preserves_explicit_permissions(self):
+        await self.start()
+        await self.command("allow all")
+        await self.command("deny 5")
+        await self.guest(user=person(5, "blocked"))
+        self.api.assert_not_awaited()
+        await self.guest(user=person(3, "bob"))
+        await self.guest(user=person(4, "john"))
+        await self.command("allow 4")
+        await self.command("deny all")
+        self.api.reset_mock()
+        await self.guest(user=person(3, "bob"))
+        self.api.assert_not_awaited()
+        await self.guest()
+        await self.guest(user=person(4, "john"))
+        self.assertEqual(self.api.await_count, 2)
+        await self.command("allow all")
+        await self.guest(user=person(5, "blocked"))
+        self.assertEqual(self.api.await_count, 2)
+
+    async def test_public_limits_and_off(self):
+        await self.command("allow all")
+        await self.command("Привет", mid=10)
+        await self.command("limit 2 1")
+        self.api.reset_mock()
+        await self.guest()
+        await self.guest()
+        self.api.assert_awaited_once()
+        self.assertIn("лимит", self.sent[-1].text)
+        await self.command("guests off")
+        await self.command("guests on")
+        self.assertFalse(self.memory.settings().guest_allow_all)
+
+    async def test_deny_all_cancels_public_request(self):
+        await self.start()
+        await self.command("allow all")
+        async with ai.gate(-100).turn():
+            await self.guest(user=person(3, "bob"), wait=False)
+            task = ai_access.jobs[3].task
+            await self.command("deny all")
+            await asyncio.gather(task, return_exceptions=True)
+            self.assertTrue(task.cancelled())
+        self.api.assert_not_awaited()
+
     async def test_shared_history_and_nickname_change(self):
         await self.command("личный запрос", mid=5)
         await self.command("system Только по делу")

@@ -13,6 +13,10 @@ from zoneinfo import ZoneInfo
 from services.antigravity import AIError
 
 
+# Keep the original 0/1 values for explicit denials and invitations.
+DENIED, INVITED, PUBLIC = 0, 1, 2
+
+
 def nickname(user):
     if getattr(user, "username", None):
         return "@" + user.username
@@ -53,9 +57,31 @@ class GuestStore:
             else:
                 db.execute("DELETE FROM guest_blocks WHERE chat=?", (chat,))
         else:
+            if key == "guests" and not value:
+                db.execute("INSERT OR REPLACE INTO preferences VALUES ('guest_allow_all','false')")
             if key == "guests" and cfg.guests != value:
                 db.execute("DELETE FROM shared_sessions")
             db.execute("INSERT OR REPLACE INTO preferences VALUES (?,?)", (key, json.dumps(value)))
+
+    def allow_all(self, db, cfg, now, chat, enabled, active):
+        if enabled and not cfg.guests:
+            self.configure(db, cfg, now, chat, "guests", True)
+        self.configure(db, cfg, now, chat, "guest_allow_all", enabled)
+        if not enabled:
+            return [uid for uid in active if not db.execute(
+                "SELECT 1 FROM guests WHERE uid=? AND allowed=?", (uid, INVITED)
+            ).fetchone()]
+        return []
+
+    @staticmethod
+    def participant(db, cfg, uid, name, create):
+        row = db.execute("SELECT * FROM guests WHERE uid=?", (uid,)).fetchone()
+        if row is None and cfg.guest_allow_all and create:
+            db.execute("INSERT INTO guests(uid,name,allowed,cooldown) VALUES (?,?,?,0)", (uid, name, PUBLIC))
+            row = db.execute("SELECT * FROM guests WHERE uid=?", (uid,)).fetchone()
+        if row and (row["allowed"] == INVITED or (cfg.guest_allow_all and row["allowed"] == PUBLIC)):
+            return row
+        return None
 
     @staticmethod
     def blocked(db, cfg, now, chat):
@@ -118,7 +144,7 @@ class GuestStore:
         if action == "allow":
             db.execute("""INSERT INTO guests(uid,name,cooldown) VALUES (?,?,0) ON CONFLICT(uid)
                           DO UPDATE SET allowed=1,name=excluded.name""", (uid, name))
-        row = db.execute("SELECT * FROM guests WHERE uid=? AND allowed", (uid,)).fetchone()
+        row = self.participant(db, cfg, uid, name, create=True)
         if not row:
             raise AIError("Пользователь не в белом списке.")
         if action == "user":
@@ -141,17 +167,19 @@ class GuestStore:
         uid, chat = msg.from_user.id, msg.chat.id
         if not self.enabled(db, cfg, chat):
             return "ignore", ""
-        row = db.execute("SELECT * FROM guests WHERE uid=? AND allowed", (uid,)).fetchone()
-        if not row:
-            return "ignore", ""
+        name = nickname(msg.from_user)
         if check == "me":
-            return "me", self.profile(db, cfg, now, row)
+            row = self.participant(db, cfg, uid, name, create=True)
+            return ("me", self.profile(db, cfg, now, row)) if row else ("ignore", "")
         target = msg.reply_to_message_id
-        if row["muted"] > now or not db.execute(
+        if not db.execute(
             "SELECT 1 FROM ai_messages WHERE chat=? AND message=? AND kind='answer'", (chat, target)
         ).fetchone():
             return "ignore", ""
         session = self.session(db, cfg, now, chat, target)
+        row = self.participant(db, cfg, uid, name, create=bool(session) and check == "admit")
+        if not row or row["muted"] > now:
+            return "ignore", ""
         if check == "verify":
             return ("ok", session) if session else ("ignore", "")
         used, total, left = self.usage(db, cfg, now, row)
@@ -164,7 +192,6 @@ class GuestStore:
             reason = f"🚫 Дневной лимит исчерпан ({used}/{row['daily']}). Обновление через {left}."
         elif cfg.guest_limit and total + reserved >= cfg.guest_limit:
             reason = f"🚫 Общий лимит исчерпан. Обновление через {left}."
-        name = nickname(msg.from_user)
         if reason:
             strikes = [t for t in json.loads(row["strikes"]) if t > now - 60] + [now]
             spam = len(strikes) >= 10
@@ -181,7 +208,10 @@ class GuestStore:
             getattr(msg.chat, "title", None) or "ЛС", status, tokens or 0))
 
     def report(self, db, cfg, now, chat, action):
-        users = db.execute("SELECT name,uid FROM guests WHERE allowed ORDER BY name").fetchall()
+        users = db.execute(
+            "SELECT name,uid FROM guests WHERE allowed=? OR (allowed=? AND ?) ORDER BY name",
+            (INVITED, PUBLIC, cfg.guest_allow_all and action == "stats"),
+        ).fetchall()
         if action == "users":
             return "👥 Гости\n" + ("\n".join(f"{n} · {u}" for n, u in users) or "Список пуст")
         if action == "logs":
@@ -204,7 +234,8 @@ class GuestStore:
         active = db.execute("SELECT COUNT(*) FROM shared_sessions WHERE ?=0 OR owner_at>=?",
                             (cfg.pause, now-cfg.pause*3600)).fetchone()[0]
         return (f"👥 Управление гостями · {'🟢 вкл.' if cfg.guests else '🔴 выкл.'}\n"
-                f"👤 Пользователей: {len(users)} · 💬 Диалогов: {active}\n"
+                f"🔑 Доступ: {'всем' if cfg.guest_allow_all else 'белый список'}\n"
+                f"👤 В белом списке: {len(users)} · 💬 Диалогов: {active}\n"
                 f"📊 Сегодня: {count}/{cfg.guest_limit or '∞'} · ⚡ {tokens} ток.\n"
                 f"🚫 Запрещённых чатов: {blocked} · Здесь: {'вкл.' if self.enabled(db,cfg,chat) else 'выкл.'}\n"
                 f"🤖 {cfg.guest_model or cfg.model} · {cfg.guest_mode}\n"

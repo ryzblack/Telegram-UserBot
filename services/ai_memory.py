@@ -35,6 +35,7 @@ class Settings:
     mode: str = "medium"
     system: str = ""
     guests: bool = False
+    guest_allow_all: bool = False
     guest_limit: int = 100
     guest_timezone: str = "Europe/Moscow"
     guest_model: str = ""

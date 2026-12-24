@@ -63,6 +63,17 @@ async def edit_service(memory, msg, text, **kwargs):
 
 async def admin(client, msg, action, value, store, preference):
     chat = msg.chat.id
+    if action in ("allow", "deny") and value.strip().casefold() == "all":
+        enabled = action == "allow"
+        async with admission:
+            revoked = await store.call(store.allow_all, chat, enabled, tuple(jobs))
+            for uid in revoked:
+                cancel_jobs(uid=uid)
+        text = ("✅ Доступ открыт всем во всех чатах с разрешённым гостевым режимом. "
+                "Личные запреты сохранены. Чтобы вернуться к белому списку, отправьте .ai deny all."
+                if enabled else "✅ Общий доступ закрыт. Сохранён белый список.")
+        await edit_service(store.memory, msg, text)
+        return
     if action in ("users", "logs") or (action == "guests" and value == "stats"):
         if action == "logs" and chat != client.me.id:
             raise AIError("Журнал доступен только в Избранном.")

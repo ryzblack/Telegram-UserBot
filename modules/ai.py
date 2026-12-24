@@ -7,6 +7,7 @@ __HELP__ = (
     "<code>.ai settings</code> — Меню с выбором по номеру\n"
     "<code>.ai mode high</code> — Уровень рассуждения\n"
     "Ответьте на сообщение Gemini без команды, чтобы продолжить диалог.\n"
+    "<code>.ai allow all</code> / <code>.ai deny all</code> — Открыть всем / вернуть белый список\n"
     "<code>.ai guests</code> — Гостевой режим и лимиты\n"
     "<code>.ai auth</code> — Войти через Избранное\n"
     "<code>.ai clean [1h]</code> — Удалить ответы и служебные сообщения ИИ\n"
